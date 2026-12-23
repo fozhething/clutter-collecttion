@@ -450,7 +450,7 @@
     "_toneMappingType": 0
   },
   {
-    "__type__": "d1000AAAABAAIAAAAAAAAAE",
+    "__type__": "c0000AAAABAAIAAAAAAAAAB",
     "_name": "",
     "_objFlags": 0,
     "__editorExtras__": {},
@@ -459,6 +459,6 @@
     },
     "_enabled": true,
     "__prefab": null,
-    "_id": "a1GameLayer00000000001"
+    "_id": "a1Root00000000000000001"
   }
 ]

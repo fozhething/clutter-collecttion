@@ -1,0 +1,305 @@
+/// <reference types="node" />
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { JsonAsset, Label, Node, Prefab, SpriteFrame } from 'cc';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+// Test 目录位于项目根目录，避免被 Cocos Creator 当作 assets 脚本编译
+export const PROJECT_ROOT = path.resolve(here, '..');
+export const ASSETS_DIR = path.join(PROJECT_ROOT, 'assets');
+export const CONFIG_JSON_DIR = path.join(ASSETS_DIR, 'config', 'json');
+
+export type MockLoadCallback = (err: Error | null, asset: any) => void;
+
+/** 读取 Test/mocks/cc.mjs 暴露的控制对象 */
+export function getMock(): any {
+    const mock = (globalThis as any).__CC_MOCK__;
+    if (!mock) {
+        throw new Error('cc 替身尚未加载，请通过 assets/Test/register.mjs 运行测试');
+    }
+    return mock;
+}
+
+export function resetMock(): void {
+    getMock().reset();
+}
+
+/** 读取 assets/config/json 下的配置 JSON（relPath 如 'levelconfig.json' 或 'level/level_1.json'） */
+export function readConfigJson(relPath: string): any {
+    const withExt = relPath.endsWith('.json') ? relPath : `${relPath}.json`;
+    return JSON.parse(readFileSync(path.join(CONFIG_JSON_DIR, withExt), 'utf8'));
+}
+
+/** 读取原项目单关 JSON：assets/config/json/level/level_<levelId>.json */
+export function readLevelJson(levelId: number): any {
+    return readConfigJson(`level/level_${levelId}.json`);
+}
+
+export function makeJsonAsset(json: any): any {
+    return new (JsonAsset as any)(json);
+}
+
+export function makeSpriteFrame(sizeOrWidth: number | { width: number; height: number }, height?: number): any {
+    if (typeof sizeOrWidth === 'number') {
+        return new (SpriteFrame as any)({ width: sizeOrWidth, height: height ?? sizeOrWidth });
+    }
+    return new (SpriteFrame as any)(sizeOrWidth);
+}
+
+export function makeItemPrefab(name = 'Item', options: any = {}): any {
+    return new (Prefab as any)(name, options);
+}
+
+/** 构造一个挂有指定脚本组件的模拟页面预制体 */
+export function makeLayerPrefabFromScript(name: string, ComponentClass: any, buildChildren?: (root: any) => void): any {
+    return new (Prefab as any)(name, {
+        build: () => {
+            const root = new Node(name);
+            if (buildChildren) buildChildren(root);
+            root.addComponent(ComponentClass);
+            return root;
+        },
+    });
+}
+
+/** 构造通用预制体（自定义节点构建函数） */
+export function makeCustomPrefab(name: string, build: () => any): any {
+    return new (Prefab as any)(name, { build });
+}
+
+/** 默认 notify 提示预制体（根节点下带一个 Label 子节点） */
+export function makeNotifyPrefab(): any {
+    return makeCustomPrefab('notify', () => {
+        const root = new Node('notify');
+        const labelNode = new Node('label');
+        const label = labelNode.addComponent(Label as any);
+        label.string = '';
+        root.addChild(labelNode);
+        return root;
+    });
+}
+
+/** resources.load 请求记录（兼容旧测试替身） */
+export function loadCalls(): Array<{ path: string; type: any }> {
+    return getMock().state.calls;
+}
+
+/** Bundle 加载请求记录：{ bundle, path, type } */
+export function bundleCalls(): Array<{ bundle: string; path: string; type: any }> {
+    return getMock().state.bundleCalls;
+}
+
+/** assetManager.loadBundle 调用记录（按调用顺序） */
+export function bundleLoadCalls(): string[] {
+    return getMock().state.bundleLoadCalls;
+}
+
+export interface DefaultLoaderOptions {
+    /** 覆盖 config:json/level/level_<id> 的返回 JSON（值为 null 时模拟空 JSON） */
+    customLevels?: Record<string | number, any>;
+    /** 指定 Bundle 缺失的物品预制体 assetId 列表 */
+    omitPrefabs?: Record<string, string[]>;
+    /** 指定 Bundle 缺失的物品贴图 assetId 列表 */
+    omitTextures?: Record<string, string[]>;
+    /** 模拟缺失的 config 关卡文件编号 */
+    omitLevelFiles?: Array<number | string>;
+    /** 模拟整个 config Bundle 资源加载失败 */
+    configError?: string;
+    /** 模拟背景加载失败的 Bundle 名称列表（assets_level / assets_bundle / resources） */
+    failBackgrounds?: string[];
+    /** 背景 SpriteFrame 原始尺寸（默认 1220x1560） */
+    bgSizes?: Record<string, { width: number; height: number }>;
+    /** 物品贴图回退创建 Sprite 节点时的原始尺寸 */
+    spriteSizes?: Record<string, { width: number; height: number }>;
+    /** 对真实资源目录中不存在的自定义 assetId 也返回模拟预制体 */
+    prefabForMissing?: boolean;
+    /** 自定义预制体工厂，用于模拟 Part3Item 等组件 */
+    prefabFactory?: (assetId: string) => any;
+    /** 请求延迟（毫秒），用于模拟异步竞态 */
+    delay?: (bundle: string, path: string, type: any) => number;
+    /** 按 `bundle:path` 精确覆写返回的资源（PreFab / SpriteFrame / JsonAsset / Error） */
+    overrides?: Record<string, any>;
+}
+
+function hasOwn(obj: Record<string, any> | undefined, key: string | number): boolean {
+    return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+/**
+ * 安装默认 Bundle 加载替身：
+ * - config：读取 assets/config/json 下的真实 JSON（可被 customLevels 覆盖）
+ * - assets_level / assets_bundle / resources：提供背景 SpriteFrame
+ * - assets_bundle / assets_items：优先按真实目录提供物品预制体，缺失时回退贴图 SpriteFrame
+ */
+export function installDefaultBundleLoader(options: DefaultLoaderOptions = {}): void {
+    getMock().setBundleHandler((bundle: string, reqPath: string, type: any, cb: MockLoadCallback) => {
+        const finish = (err: Error | null, asset: any) => {
+            const delayMs = options.delay ? options.delay(bundle, reqPath, type) : 0;
+            if (delayMs > 0) {
+                setTimeout(() => cb(err, asset), delayMs);
+            } else {
+                queueMicrotask(() => cb(err, asset));
+            }
+        };
+
+        // ---------------- 精确覆写 ----------------
+        const overrideKey = `${bundle}:${reqPath}`;
+        if (options.overrides && Object.prototype.hasOwnProperty.call(options.overrides, overrideKey)) {
+            const override = options.overrides[overrideKey];
+            if (override instanceof Error) {
+                finish(override, null);
+            } else {
+                finish(null, override);
+            }
+            return;
+        }
+
+        // ---------------- config Bundle ----------------
+        if (bundle === 'config') {
+            if (options.configError) {
+                finish(new Error(options.configError), null);
+                return;
+            }
+            if (type === JsonAsset) {
+                const levelMatch = /^json\/level\/level_(\d+)$/.exec(reqPath);
+                if (levelMatch) {
+                    const id = levelMatch[1];
+                    if (options.omitLevelFiles && options.omitLevelFiles.map(String).includes(id)) {
+                        finish(new Error(`找不到关卡文件 level_${id}`), null);
+                        return;
+                    }
+                    if (hasOwn(options.customLevels, id)) {
+                        const custom = options.customLevels![id];
+                        finish(null, makeJsonAsset(custom === null ? null : JSON.parse(JSON.stringify(custom))));
+                        return;
+                    }
+                }
+                try {
+                    const rel = reqPath.startsWith('json/') ? reqPath.slice('json/'.length) : reqPath;
+                    const json = readConfigJson(rel);
+                    finish(null, makeJsonAsset(json));
+                } catch (err) {
+                    finish(err as Error, null);
+                }
+                return;
+            }
+            finish(new Error(`mock 不支持的 config 资源类型：${reqPath}`), null);
+            return;
+        }
+
+        // ---------------- 背景 SpriteFrame ----------------
+        if (type === SpriteFrame) {
+            const bgLevelMatch = /^texture\/gamebg\/([^/]+)\/spriteFrame$/.exec(reqPath);
+            if (bundle === 'assets_level' && bgLevelMatch) {
+                if ((options.failBackgrounds || []).includes('assets_level')) {
+                    finish(new Error(`模拟缺失背景 assets_level:${reqPath}`), null);
+                    return;
+                }
+                const bg = bgLevelMatch[1];
+                const size = (options.bgSizes && options.bgSizes[bg]) || { width: 1220, height: 1560 };
+                finish(null, makeSpriteFrame(size));
+                return;
+            }
+
+            const bgBundleMatch = /^texture\/bg\/bg_([^/]+)\/spriteFrame$/.exec(reqPath);
+            if (bundle === 'assets_bundle' && bgBundleMatch) {
+                if ((options.failBackgrounds || []).includes('assets_bundle')) {
+                    finish(new Error(`模拟缺失背景 assets_bundle:${reqPath}`), null);
+                    return;
+                }
+                const bg = bgBundleMatch[1];
+                const size = (options.bgSizes && options.bgSizes[bg]) || { width: 1220, height: 1560 };
+                finish(null, makeSpriteFrame(size));
+                return;
+            }
+
+            if (bundle === 'resources' && reqPath.startsWith('texture/bg_start1')) {
+                if ((options.failBackgrounds || []).includes('resources')) {
+                    finish(new Error(`模拟缺失背景 resources:${reqPath}`), null);
+                    return;
+                }
+                finish(null, makeSpriteFrame({ width: 720, height: 1560 }));
+                return;
+            }
+
+            if (bundle === 'assets_bundle' && reqPath.startsWith('texture/main/')) {
+                finish(null, makeSpriteFrame({ width: 180, height: 76 }));
+                return;
+            }
+
+            const textureMatch = /^texture\/type\/(.+)\/spriteFrame$/.exec(reqPath);
+            if ((bundle === 'assets_bundle' || bundle === 'assets_items') && textureMatch) {
+                const assetId = textureMatch[1];
+                if ((options.omitTextures?.[bundle] || []).includes(assetId)) {
+                    finish(new Error(`模拟缺失贴图 ${bundle}:${reqPath}`), null);
+                    return;
+                }
+                const realFile = path.join(ASSETS_DIR, bundle, 'texture', 'type', `${assetId}.png`);
+                if (!options.prefabForMissing && !existsSync(realFile)) {
+                    finish(new Error(`找不到贴图 ${bundle}:${reqPath}`), null);
+                    return;
+                }
+                const size = (options.spriteSizes && options.spriteSizes[assetId]) || { width: 120, height: 90 };
+                finish(null, makeSpriteFrame(size));
+                return;
+            }
+
+            finish(new Error(`mock 找不到 SpriteFrame ${bundle}:${reqPath}`), null);
+            return;
+        }
+
+        // ---------------- 资源包内通用 UI 预制体 ----------------
+        if (type === Prefab && bundle === 'resources' && reqPath === 'common/prefab/notify') {
+            finish(null, makeNotifyPrefab());
+            return;
+        }
+
+        // ---------------- 物品 Prefab ----------------
+        if (type === Prefab && (bundle === 'assets_bundle' || bundle === 'assets_items')) {
+            const prefabMatch = /^prefab\/type\/(.+)$/.exec(reqPath);
+            if (prefabMatch) {
+                const assetId = prefabMatch[1];
+                if ((options.omitPrefabs?.[bundle] || []).includes(assetId)) {
+                    finish(new Error(`模拟缺失预制体 ${bundle}:${reqPath}`), null);
+                    return;
+                }
+                if (options.prefabFactory) {
+                    finish(null, options.prefabFactory(assetId));
+                    return;
+                }
+                const realFile = path.join(ASSETS_DIR, bundle, 'prefab', 'type', `${assetId}.prefab`);
+                if (!options.prefabForMissing && !existsSync(realFile)) {
+                    finish(new Error(`找不到预制体 ${bundle}:${reqPath}`), null);
+                    return;
+                }
+                finish(null, makeItemPrefab(assetId));
+                return;
+            }
+        }
+
+        finish(new Error(`mock 找不到资源 ${bundle}:${reqPath}`), null);
+    });
+}
+
+/** 轮询等待条件成立 */
+export function waitFor(predicate: () => boolean, message = '等待条件超时'): Promise<void> {
+    const maxSteps = 400;
+    return new Promise((resolve, reject) => {
+        let steps = 0;
+        const tick = () => {
+            if (predicate()) {
+                resolve();
+                return;
+            }
+            steps += 1;
+            if (steps >= maxSteps) {
+                reject(new Error(message));
+                return;
+            }
+            setImmediate(tick);
+        };
+        tick();
+    });
+}

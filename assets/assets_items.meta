@@ -6,6 +6,8 @@
   "files": [],
   "subMetas": {},
   "userData": {
-    "isBundle": true
+    "isBundle": true,
+    "bundleName": "assets_items",
+    "priority": 1
   }
 }
