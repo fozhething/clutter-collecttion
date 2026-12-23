@@ -12,6 +12,27 @@ export class Color {
 
 const activeTimers = new Set();
 
+function getNodeWorldTransform(node) {
+    let scaleX = 1;
+    let scaleY = 1;
+    let x = 0;
+    let y = 0;
+    const chain = [];
+    let current = node;
+    while (current) {
+        chain.unshift(current);
+        current = current.parent;
+    }
+    for (const n of chain) {
+        const pos = n._worldPosition ? { x: n._worldPosition.x, y: n._worldPosition.y } : n.position;
+        x += (pos.x || 0) * scaleX;
+        y += (pos.y || 0) * scaleY;
+        scaleX *= n.scale.x;
+        scaleY *= n.scale.y;
+    }
+    return { x, y, scaleX, scaleY };
+}
+
 export class Component {
     constructor() {
         this.node = null;
@@ -98,6 +119,24 @@ export class UITransform extends Component {
         } else {
             this.anchorPoint = { x, y };
         }
+    }
+    convertToNodeSpaceAR(worldPos) {
+        const tf = this.node ? getNodeWorldTransform(this.node) : { x: 0, y: 0, scaleX: 1, scaleY: 1 };
+        const sx = tf.scaleX || 1;
+        const sy = tf.scaleY || 1;
+        return new Vec3(
+            ((worldPos.x || 0) - tf.x) / sx,
+            ((worldPos.y || 0) - tf.y) / sy,
+            0
+        );
+    }
+    getBoundingBoxToWorld() {
+        const tf = this.node ? getNodeWorldTransform(this.node) : { x: 0, y: 0, scaleX: 1, scaleY: 1 };
+        const width = (this.contentSize.width || 0) * tf.scaleX;
+        const height = (this.contentSize.height || 0) * tf.scaleY;
+        const minX = tf.x - width * (this.anchorPoint.x ?? 0.5);
+        const minY = tf.y - height * (this.anchorPoint.y ?? 0.5);
+        return new Rect(minX, minY, width, height);
     }
 }
 
@@ -204,6 +243,14 @@ export class AudioSource extends Component {
 
 export class BlockInputEvents extends Component {}
 
+export class PolygonCollider2D extends Component {
+    constructor() {
+        super();
+        this.points = [];
+        this.editing = false;
+    }
+}
+
 export class EditBox extends Component {
     constructor() {
         super();
@@ -286,6 +333,42 @@ export class Layout extends Component {
 Layout.Type = { NONE: 0, HORIZONTAL: 1, VERTICAL: 2, GRID: 3 };
 Layout.AxisDirection = { HORIZONTAL: 0, VERTICAL: 1 };
 Layout.ResizeMode = { NONE: 0, CONTAINER: 1, CHILDREN: 2 };
+
+export class Vec2 {
+    constructor(x = 0, y = 0) {
+        this.x = x;
+        this.y = y;
+    }
+    clone() {
+        return new Vec2(this.x, this.y);
+    }
+    static distance(a, b) {
+        const dx = (a?.x || 0) - (b?.x || 0);
+        const dy = (a?.y || 0) - (b?.y || 0);
+        return Math.sqrt(dx * dx + dy * dy);
+    }
+}
+
+export class Rect {
+    constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = x;
+        this.y = y;
+        this.width = width;
+        this.height = height;
+    }
+    get xMin() {
+        return this.x;
+    }
+    get xMax() {
+        return this.x + this.width;
+    }
+    get yMin() {
+        return this.y;
+    }
+    get yMax() {
+        return this.y + this.height;
+    }
+}
 
 export class Vec3 {
     constructor(x = 0, y = 0, z = 0) {
@@ -404,12 +487,38 @@ export class SpriteFrame {
 }
 
 export class EventTouch {
-    constructor(x = 0, y = 0) {
+    constructor(optionsOrX = 0, y = 0) {
         this.type = 'touch-end';
-        this._location = { x, y };
+        if (optionsOrX && typeof optionsOrX === 'object') {
+            const opts = optionsOrX;
+            this.touches = opts.touches || [];
+            const loc = opts.location || (this.touches[0] ? this.touches[0].getUILocation() : { x: 0, y: 0 });
+            this._location = { x: loc.x, y: loc.y };
+            const delta = opts.delta || (this.touches[0] && this.touches[0].getUIDelta ? this.touches[0].getUIDelta() : { x: 0, y: 0 });
+            this._delta = { x: delta.x || 0, y: delta.y || 0 };
+        } else {
+            this.touches = [];
+            this._location = { x: optionsOrX, y };
+            this._delta = { x: 0, y: 0 };
+        }
+    }
+    getTouches() {
+        return this.touches;
     }
     getUILocation() {
-        return { x: this._location.x, y: this._location.y };
+        return new Vec2(this._location.x, this._location.y);
+    }
+    getUIDelta() {
+        return new Vec2(this._delta.x, this._delta.y);
+    }
+}
+
+export class EventMouse {
+    constructor(scrollY = 0) {
+        this._scrollY = typeof scrollY === 'object' && scrollY !== null ? (scrollY.scrollY ?? 0) : scrollY;
+    }
+    getScrollY() {
+        return this._scrollY;
     }
 }
 
@@ -526,7 +635,12 @@ export class Node {
         if (this._worldPosition) {
             return new Vec3(this._worldPosition.x, this._worldPosition.y, this._worldPosition.z);
         }
-        return new Vec3(this.position.x, this.position.y, this.position.z || 0);
+        const tf = getNodeWorldTransform(this);
+        return new Vec3(tf.x, tf.y, 0);
+    }
+    getWorldScale() {
+        const tf = getNodeWorldTransform(this);
+        return new Vec3(tf.scaleX, tf.scaleY, 1);
     }
     setWorldPosition(x, y = 0, z = 0) {
         if (x && typeof x === 'object') {
@@ -562,6 +676,10 @@ export class Node {
         const component = new ctor();
         component.node = this;
         this.components.push(component);
+        if (typeof component.onLoad === 'function' && !component._onLoadCalled) {
+            component._onLoadCalled = true;
+            component.onLoad();
+        }
         return component;
     }
     getComponent(ctor) {
@@ -615,7 +733,13 @@ export class Node {
     }
 }
 
-Node.EventType = { TOUCH_START: 'touch-start', TOUCH_END: 'touch-end', TOUCH_CANCEL: 'touch-cancel' };
+Node.EventType = {
+    TOUCH_START: 'touch-start',
+    TOUCH_MOVE: 'touch-move',
+    TOUCH_END: 'touch-end',
+    TOUCH_CANCEL: 'touch-cancel',
+    MOUSE_WHEEL: 'mouse-wheel',
+};
 
 export class Prefab {
     constructor(name = 'Prefab', options = {}) {
@@ -679,12 +803,12 @@ export function instantiate(prefab) {
     }
     const root = new Node(prefab && prefab.name ? prefab.name : 'Instance');
     const rootTransform = root.addComponent(UITransform);
-    const rootSize = (prefab && prefab.rootSize) || { width: 0, height: 0 };
-    rootTransform.setContentSize(rootSize.width, rootSize.height);
+    const childSize = (prefab && prefab.childSize) || { width: 200, height: 150 };
+    const rootSize = (prefab && prefab.rootSize) || { width: childSize.width, height: childSize.height };
+    rootTransform.setContentSize(rootSize.width || childSize.width, rootSize.height || childSize.height);
 
     const img = new Node('img');
     const imgTransform = img.addComponent(UITransform);
-    const childSize = (prefab && prefab.childSize) || { width: 200, height: 150 };
     imgTransform.setContentSize(childSize.width, childSize.height);
     img.addComponent(Sprite);
     root.addChild(img);

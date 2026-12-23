@@ -18,7 +18,9 @@ import { LayerManager } from '../assets/scripts/ui/LayerManager';
 import {
     bundleCalls,
     installDefaultBundleLoader,
+    makeMouseWheelEvent,
     makeNodeTree,
+    makeTouchEvent,
     resetMock,
     waitFor,
     type DefaultLoaderOptions,
@@ -128,8 +130,9 @@ function createGameLayerTree(): Node {
             ndDifficulty: {},
             ndTitleImg: {},
             ndPart3: {
+                size: { width: 720, height: 1560 },
                 children: {
-                    imgBg: { sprite: true, size: { width: 720, height: 1560 } },
+                    imgBg: { sprite: true, size: { width: 1220, height: 1560 } },
                 },
             },
             ndActionTop: {},
@@ -163,14 +166,24 @@ async function bootGameLayer(
 }
 
 function makeSmallLevel(overrides: Record<string, any> = {}): any {
-    return {
+    const { keepPositions, ...rest } = overrides;
+    const level: any = {
         bgPosX: 0,
         bg: '2',
         levelName: '测试小关',
         order: [{ type: 1, count: 1 }],
         content: [{ id: '1-1', x: 0, y: 0 }],
-        ...overrides,
+        ...rest,
     };
+    if (!keepPositions && Array.isArray(level.content)) {
+        // 分开摆放，避免默认 200x150 模拟物品相互遮挡
+        level.content = level.content.map((item: any, index: number) => ({
+            ...item,
+            x: -240 + (index % 3) * 240,
+            y: 500 - Math.floor(index / 3) * 200,
+        }));
+    }
+    return level;
 }
 
 function orderSlots(layer: GameLayer): Part1Item[] {
@@ -205,10 +218,27 @@ function findBoardItemNode(root: Node, instanceId: string): Node {
     return node!;
 }
 
+function clickBoardAt(root: Node, x: number, y: number): void {
+    const boardNode = root.getChildByName('ndPart3')!;
+    boardNode.emit(Node.EventType.TOUCH_START, makeTouchEvent({ x, y }));
+    boardNode.emit(Node.EventType.TOUCH_END, makeTouchEvent({ x, y }));
+}
+
 function clickItemNode(root: Node, instanceId: string): Node {
     const node = findBoardItemNode(root, instanceId);
-    node.emit(Node.EventType.TOUCH_END);
+    const pos = node.getWorldPosition();
+    clickBoardAt(root, pos.x, pos.y);
     return node;
+}
+
+function dragBoard(root: Node, dx: number, dy: number): void {
+    const boardNode = root.getChildByName('ndPart3')!;
+    boardNode.emit(Node.EventType.TOUCH_START, makeTouchEvent({ x: 0, y: 0 }));
+    boardNode.emit(
+        Node.EventType.TOUCH_MOVE,
+        makeTouchEvent({ x: dx, y: dy }, { x: dx, y: dy })
+    );
+    boardNode.emit(Node.EventType.TOUCH_END, makeTouchEvent({ x: dx, y: dy }, { x: dx, y: dy }));
 }
 
 function clickOrderAd(layer: GameLayer, slotIndex: number): void {
@@ -482,6 +512,7 @@ test('非匹配物品进暂存篮：飞向对应槽并刷新；第 4 件弹 Fill
         );
 
         // 第 5 件放满最后一个槽 → 立即失败并弹 FailPopup
+        stub.closed.length = 0;
         clickItemNode(root, '9-5#4');
         await waitFor(
             () => stub.opened.some((call) => call.id === UIID.FailPopup) && model.status === 'fail',
@@ -493,6 +524,8 @@ test('非匹配物品进暂存篮：飞向对应槽并刷新；第 4 件弹 Fill
         assert.equal(model.basketItems.length, 5);
         assert.deepEqual(failEvents, [['basket_full']]);
         assert.equal(stub.opened.filter((call) => call.id === UIID.FillBasketTipPopup).length, 1);
+        // 失败弹窗出现前关闭篮满提示，避免两个弹窗重叠
+        assert.ok(stub.closed.includes(UIID.FillBasketTipPopup));
         assert.ok(logs.some((line) => line.includes('[Analytics:Mock] level_finish') && line.includes('"win":false')));
         await waitFor(() => baskets[4].itemData?.instanceId === '9-5#4', '第 5 件未刷新到暂存槽');
     } finally {
@@ -547,10 +580,11 @@ test('reviveFromFail：清空暂存篮、退回物品重建到棋盘并可再次
             () => boardViewOf(layer).getActiveItems().length === 6 && basketsEmpty(layer),
             '回退物品未重建或暂存篮未刷新'
         );
-        // 退回物品可再次点击进入暂存篮
-        clickItemNode(root, '9-1#0');
+        // 退回物品可再次点击进入暂存篮（选择最后追加的最上层物品，避免随机落点重叠遮挡）
+        clickItemNode(root, '9-5#4');
         assert.equal(model.basketItems.length, 1);
-        await waitFor(() => basketSlots(layer)[0].itemData?.instanceId === '9-1#0', '退回物品再次点击未进入暂存槽');
+        assert.equal(model.basketItems[0].instanceId, '9-5#4');
+        await waitFor(() => basketSlots(layer)[0].itemData?.instanceId === '9-5#4', '退回物品再次点击未进入暂存槽');
         assert.equal(stub.opened.filter((call) => call.id === UIID.FailPopup).length, 1);
     } finally {
         EventManager.instance.off(GameEvent.LEVEL_REVIVE, onRevive);
@@ -592,7 +626,7 @@ test('clearBasketToBoard：playing 时退回全部物品并刷新视图，空篮
     );
 });
 
-test('btnSet：点击后暂停计时并打开 SetPopup {inGame:true}，暂停期间点击物品无效', async () => {
+test('btnSet：点击后暂停计时并打开 SetPopup {inGame:true}，暂停期间拖拽/滚轮/点击均无效，恢复后正常', async () => {
     const level = makeSmallLevel({
         order: [{ type: 1, count: 1 }],
         content: [{ id: '1-1', x: 0, y: 0 }],
@@ -607,12 +641,68 @@ test('btnSet：点击后暂停计时并打开 SetPopup {inGame:true}，暂停期
     assert.deepEqual(setCall!.params, { inGame: true });
 
     const node = findBoardItemNode(root, '1-1#0');
-    node.emit(Node.EventType.TOUCH_END);
+    const contentRoot = root.getChildByPath('ndPart3/imgBg')!;
+    const boardNode = root.getChildByName('ndPart3')!;
+    clickItemNode(root, '1-1#0');
+    dragBoard(root, 50, 0);
+    boardNode.emit(Node.EventType.MOUSE_WHEEL, makeMouseWheelEvent(1));
     assert.equal(model.boardItems.length, 1);
     assert.equal(model.activeOrders[0].collectedCount, 0);
     assert.equal(node.isValid, true);
     assert.equal(itemsRoot(root).children.includes(node), true);
     assert.equal(boardViewOf(layer).getActiveItems().length, 1);
+    assert.equal(contentRoot.position.x, 0);
+    assert.equal(contentRoot.scale.x, 1);
+
+    // 继续游戏后恢复交互
+    layer.setPaused(false);
+    dragBoard(root, 50, 0);
+    assert.equal(contentRoot.position.x, 50);
+});
+
+test('遮挡与交互守卫集成：被遮挡物品点击不触发模型计数，移走上层后恢复可点', async () => {
+    const level = makeSmallLevel({
+        keepPositions: true,
+        order: [{ type: 1, count: 1 }],
+        content: [
+            { id: '1-1', x: 0, y: 0 },
+            { id: '9-1', x: 80, y: 0 },
+        ],
+    });
+    const { root, layer, stub } = await bootGameLayer(90, { customLevels: { 90: level } });
+    const model = modelOf(layer);
+    const lowerComp = itemsRoot(root).getChildByName('1-1#0')!.getComponent(Part3Item)!;
+    const upperComp = itemsRoot(root).getChildByName('9-1#1')!.getComponent(Part3Item)!;
+    assert.equal(lowerComp.isBlocked, true);
+    assert.equal(upperComp.isBlocked, false);
+
+    let shakeCalls = 0;
+    const originalShake = lowerComp.playBlockedShake.bind(lowerComp);
+    lowerComp.playBlockedShake = () => {
+        shakeCalls++;
+        originalShake();
+    };
+
+    // 点击只落在下层被遮挡物品上
+    clickBoardAt(root, -50, 0);
+    assert.equal(shakeCalls, 1);
+    assert.equal(model.boardItems.length, 2);
+    assert.equal(model.activeOrders[0].collectedCount, 0);
+    assert.equal(model.basketItems.length, 0);
+
+    // 点击上层物品右侧（不落在下层）进入暂存篮
+    clickBoardAt(root, 120, 0);
+    await waitFor(
+        () => model.basketItems.length === 1 && model.basketItems[0].instanceId === '9-1#1',
+        '上层物品未进入暂存篮'
+    );
+    assert.equal(lowerComp.isBlocked, false);
+    assert.equal(lowerComp.itemSprite?.color?.r, 255);
+
+    // 上层移走后下层可正常收集并完成最后订单
+    clickBoardAt(root, 0, 0);
+    assert.equal(model.boardItems.length, 0);
+    await waitFor(() => stub.opened.some((call) => call.id === UIID.WinPopup), '收集下层物品后未完成订单');
 });
 
 // ===================== 解锁广告与订单磁铁 =====================

@@ -6,18 +6,23 @@ import {
     AudioClip,
     Button,
     EditBox,
+    EventMouse,
+    EventTouch,
     JsonAsset,
     Label,
     Node,
+    PolygonCollider2D,
     Prefab,
     ProgressBar,
     Slider,
     Sprite,
     SpriteFrame,
     UITransform,
+    Vec2,
 } from 'cc';
 import { Part1Item } from '../assets/scripts/game/Part1Item';
 import { Part2Item } from '../assets/scripts/game/Part2Item';
+import { Part3Item } from '../assets/scripts/game/Part3Item';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -138,6 +143,70 @@ export function makeItemPrefab(name = 'Item', options: any = {}): any {
 /** 给节点挂载指定组件并返回组件实例（测试辅助） */
 export function attachComponent<T = any>(node: Node, ctor: new (...args: any[]) => T): T {
     return node.addComponent(ctor as any) as T;
+}
+
+/** 构造带可选多边形顶点的 Part3Item 物品预制体（测试遮挡/多边形命中用） */
+export function makePart3ItemPrefab(
+    size: { width: number; height: number } = { width: 200, height: 150 },
+    polygon?: Array<{ x: number; y: number }>
+): any {
+    return makeCustomPrefab('Part3ItemMock', () => {
+        const root = new Node('Part3Item');
+        (root.addComponent(UITransform as any) as any).setContentSize(size.width, size.height);
+        root.addComponent(Part3Item as any);
+        const img = new Node('img');
+        (img.addComponent(UITransform as any) as any).setContentSize(size.width, size.height);
+        img.addComponent(Sprite as any);
+        const collider = img.addComponent(PolygonCollider2D as any) as any;
+        if (polygon) {
+            collider.points = polygon.map((p) => new (Vec2 as any)(p.x, p.y));
+        }
+        root.addChild(img);
+        return root;
+    });
+}
+
+/** 构造单个触摸点（供 makeTouchEvent 使用） */
+export function makeMockTouch(x: number, y: number, deltaX = 0, deltaY = 0): any {
+    return {
+        getUILocation: () => new (Vec2 as any)(x, y),
+        getUIDelta: () => new (Vec2 as any)(deltaX, deltaY),
+    };
+}
+
+/** 构造 EventTouch：可传触摸数组、{location,delta} 或位置坐标 */
+export function makeTouchEvent(touchesOrLocation: any, delta?: { x: number; y: number }): any {
+    if (Array.isArray(touchesOrLocation)) {
+        return new (EventTouch as any)({ touches: touchesOrLocation });
+    }
+    if (
+        touchesOrLocation &&
+        typeof touchesOrLocation === 'object' &&
+        ('touches' in touchesOrLocation || 'location' in touchesOrLocation)
+    ) {
+        return new (EventTouch as any)(touchesOrLocation);
+    }
+    const loc = touchesOrLocation || { x: 0, y: 0 };
+    const touch = makeMockTouch(loc.x, loc.y, delta?.x || 0, delta?.y || 0);
+    return new (EventTouch as any)({ touches: [touch], location: loc, delta: delta || { x: 0, y: 0 } });
+}
+
+/** 构造鼠标滚轮事件 */
+export function makeMouseWheelEvent(scrollY: number): any {
+    return new (EventMouse as any)(scrollY);
+}
+
+export function setBoardViewport(
+    view: any,
+    options: { contentW: number; contentH: number; viewW?: number; viewH?: number }
+): void {
+    const viewW = options.viewW ?? 720;
+    const viewH = options.viewH ?? 1560;
+    const boardTf = view.node.getComponent(UITransform as any) || view.node.addComponent(UITransform as any);
+    boardTf.setContentSize(viewW, viewH);
+    const root = view.contentRoot || view.node;
+    const rootTf = root.getComponent(UITransform as any) || root.addComponent(UITransform as any);
+    rootTf.setContentSize(options.contentW, options.contentH);
 }
 
 /** 模拟原版 prefab/item/Part1Item（供 GameLayer.setupSlots 默认加载） */

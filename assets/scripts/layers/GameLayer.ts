@@ -140,6 +140,7 @@ export class GameLayer extends BaseComp {
     public async enterLevel(levelId: number): Promise<void> {
         const token = ++this._enterToken;
         this._fillBasketTipShown = false;
+        LayerManager.instance.close(UIID.FillBasketTipPopup);
 
         let config: LevelConfig;
         try {
@@ -203,6 +204,9 @@ export class GameLayer extends BaseComp {
                 host.addChild(itemsNode);
             }
             this._boardView.itemsContainer = itemsNode;
+            this._boardView.setInteractionGuard(
+                () => this._model.status !== 'playing' || this._model.isPaused || this._model.isSettled
+            );
         }
 
         this._flyLayer = this.node.getChildByName('ndActionTop') || this.node.getChildByName('ndAction') || this.node;
@@ -443,6 +447,7 @@ export class GameLayer extends BaseComp {
                 stars,
                 Math.floor(this._model.elapsedSeconds)
             );
+            LayerManager.instance.close(UIID.FillBasketTipPopup);
             void LayerManager.instance.open(UIID.WinPopup, {
                 level: this._model.levelId,
                 stars,
@@ -461,6 +466,7 @@ export class GameLayer extends BaseComp {
             0,
             Math.floor(this._model.elapsedSeconds)
         );
+        LayerManager.instance.close(UIID.FillBasketTipPopup);
         void LayerManager.instance.open(UIID.FailPopup, { level: this._model.levelId });
     }
 
