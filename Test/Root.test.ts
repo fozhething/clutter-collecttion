@@ -91,10 +91,11 @@ test('onLoad 按窗口比例设置分辨率策略，onDestroy 取消 canvas-resi
     assert.equal((getView() as any)._listeners.length, 0);
 });
 
-test('start 初始化 LayerManager、音频与存档、注册 GameLayer 工厂并打开 LoadingLayer', async () => {
+test('start 初始化 LayerManager、音频与存档、打开 LoadingLayer，不再注册 GameLayer 代码工厂', async () => {
     installDefaultBundleLoader({
         overrides: {
             'resources:prefab/LoadingLayer': makeCustomPrefab('LoadingLayer', () => new Node('LoadingLayer')),
+            'assets_bundle:prefab/layer/GameLayer': makeCustomPrefab('GameLayer', () => new Node('GameLayer')),
         },
     });
     const canvas = new Node('Canvas');
@@ -137,19 +138,15 @@ test('start 初始化 LayerManager、音频与存档、注册 GameLayer 工厂�
         AudioManager.instance.syncMusicState = originalSync;
     }
 
-    // 工厂注册：打开 GameLayer 走代码工厂，不请求原版 GameLayer 预制体
-    UserData.instance.data.guideCompleted = true;
-    UserData.instance.data.level2TipShown = true;
+    // 打开 GameLayer 由 LayerManager 直接加载原版 GameLayer 预制体（不再走代码工厂）
     const gameNode = await LayerManager.instance.open(UIID.GameLayer, { level: 2 });
     assert.ok(gameNode);
     assert.equal(gameNode!.name, 'GameLayer');
     assert.equal(gameNode!.parent, layerUi);
-    assert.ok(gameNode!.getComponent(GameLayer));
-    assert.equal(
+    assert.ok(
         bundleCalls().some(
             (call) => call.bundle === 'assets_bundle' && call.path === 'prefab/layer/GameLayer'
-        ),
-        false
+        )
     );
     (root as any).onDestroy();
 });

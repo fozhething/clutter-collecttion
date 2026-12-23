@@ -198,3 +198,23 @@ test('getItemTypeName 从 itemtype.json 取中文名，未登记类型回退', a
     const items = readLevelJson(1);
     assert.ok(Array.isArray(items.content));
 });
+
+test('getItemType 返回分类配置副本，getItemEffect 返回物品素材对应效果编号', async () => {
+    installDefaultBundleLoader();
+    await ConfigLoader.loadAll();
+
+    const type = ConfigLoader.getItemType('422');
+    assert.ok(type);
+    assert.equal(type!.type, 422);
+    assert.equal(type!.name, '杂志');
+    assert.ok(type!.icon);
+    type!.name = '被改写';
+    assert.equal(ConfigLoader.getItemType(422)!.name, '杂志');
+    assert.equal(ConfigLoader.getItemType(99999), undefined);
+    assert.equal(ConfigLoader.getItemType('nope'), undefined);
+
+    assert.ok(ConfigLoader.itemEffects.length > 0);
+    const firstEffect = ConfigLoader.itemEffects[0];
+    assert.equal(ConfigLoader.getItemEffect(firstEffect.id), firstEffect.effect);
+    assert.equal(ConfigLoader.getItemEffect('no-such-item-id'), undefined);
+});

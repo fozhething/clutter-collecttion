@@ -4,8 +4,8 @@ import type { ContentConfig } from '../core/ConfigLoader';
 const { ccclass, property } = _decorator;
 
 /**
- * 原项目场景杂物单品组件的最小实现。
- * 仅用于让 assets_bundle 的物品预制体不出现 Missing Script，并初始化基础摆放数据。
+ * 原项目场景杂物单品组件（本阶段仅保留基础摆放与数据初始化，
+ * 遮挡判定与多边形命中在第八阶段实现）。
  */
 @ccclass('Part3Item')
 export class Part3Item extends Component {

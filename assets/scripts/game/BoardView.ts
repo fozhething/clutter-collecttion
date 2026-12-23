@@ -8,165 +8,207 @@ const { ccclass } = _decorator;
 const BOARD_WIDTH = 720;
 const BOARD_HEIGHT = 1560;
 
-interface ItemNodeResult {
-    node: Node | null;
-    instanceId: string;
-}
-
 /**
  * 棋盘视图：只负责资源加载、摆放物品与上报点击，不做规则判断。
- * 数据由 GameModel/ConfigLoader 提供，这里不持有本局逻辑状态。
+ * 本阶段沿用整图 contain 显示 + 物品节点直接点击，拖拽缩放/遮挡/多边形命中留待第八阶段。
  */
 @ccclass('BoardView')
 export class BoardView extends Component {
-    /** 物品点击回调：只上报被点击物品的 instanceId */
-    public onItemClick: ((instanceId: string) => void) | null = null;
+    /** 供 GameLayer.bindUINodes 注入原版 prefab 的节点 */
+    public contentRoot: Node | null = null;
+    public bgSprite: Sprite | null = null;
+    public itemsContainer: Node | null = null;
 
-    private _stage: Node | null = null;
-    private _bgNode: Node | null = null;
-    private _bgSprite: Sprite | null = null;
-    private _itemsRoot: Node | null = null;
-    private _touchHandlers = new Map<Node, () => void>();
-    private _buildToken = 0;
-    /** 当前关卡配置的原始物品信息，供退回场景时按原坐标/缩放/角度还原 */
+    private _items: Part3Item[] = [];
     private _contentMap = new Map<string, ContentConfig>();
+    private _touchHandlers = new Map<Node, () => void>();
+    private _onItemClick: ((item: Part3Item) => void) | null = null;
+    private _buildToken = 0;
 
-    /** 按 instanceId 移除并销毁单个物品节点 */
-    public removeItem(instanceId: string): boolean {
-        const items = this._itemsRoot;
-        if (!items) return false;
-        const node = items.getChildByName(instanceId);
-        if (!node) return false;
-        this._unbindTouch(node);
-        items.removeChild(node);
-        node.destroy();
-        return true;
+    private _fallbackRoot: Node | null = null;
+    private _fallbackBgSprite: Sprite | null = null;
+    private _fallbackItems: Node | null = null;
+
+    public setOnItemClickListener(cb: (item: Part3Item) => void): void {
+        this._onItemClick = cb;
+    }
+
+    /** 当前仍可点击的棋盘物品（未收集且节点有效） */
+    public getActiveItems(): Part3Item[] {
+        return this._items.filter((item) => !item.collected && item.node.isValid);
+    }
+
+    /** 标记物品已收集并解绑点击；不销毁节点（由 GameLayer 接管飞行动画） */
+    public removeItem(item: Part3Item): void {
+        if (!item) return;
+        item.collected = true;
+        this._unbindTouch(item.node);
     }
 
     /**
-     * 按真实关卡配置重建舞台：先清空旧物品，再异步加载背景与全部物品。
+     * 按真实关卡配置重建棋盘：记录原始物品配置、加载背景并应用 contain 缩放，再创建全部物品。
      * 加载期间若组件被销毁或已开始新一轮 buildBoard，则丢弃本次结果。
      */
     public async buildBoard(level: LevelConfig): Promise<void> {
         const token = ++this._buildToken;
-        this._ensureStage();
-        this._clearItems();
+        const host = this._resolveHost();
+        const contentRoot = host.contentRoot;
+        const container = host.container;
 
         this._contentMap = new Map<string, ContentConfig>();
         for (const entry of level.content || []) {
             this._contentMap.set(entry.instanceId, entry);
         }
 
+        this._clearItems(container);
+
         const bgFrame = await this._loadBackgroundSprite(level.bg);
         if (token !== this._buildToken || !this.isValid) return;
 
+        this._applyBackground(contentRoot, host.bgSprite, bgFrame, level.bgPosX || 0);
+
         const entries = level.content || [];
-        const results = await Promise.all(entries.map((entry) => this._createItemNode(entry)));
+        const nodes = await Promise.all(entries.map((entry) => this._createItemNode(entry)));
         if (token !== this._buildToken || !this.isValid) {
-            // 丢弃过期结果：销毁已创建但尚未挂载的物品节点
-            for (const result of results) {
-                if (result.node) result.node.destroy();
+            for (const node of nodes) {
+                if (node) node.destroy();
             }
             return;
         }
 
-        this._applyBackground(bgFrame);
-
-        const items = this._itemsRoot!;
-        for (let i = 0; i < results.length; i++) {
-            const result = results[i];
-            if (!result.node) continue;
-            items.addChild(result.node);
-            result.node.setSiblingIndex(i);
-            this._bindTouch(result.node, result.instanceId);
+        for (let i = 0; i < entries.length; i++) {
+            const node = nodes[i];
+            if (!node) continue;
+            const comp = this._prepareItemNode(node, entries[i]);
+            container.addChild(node);
+            node.setSiblingIndex(container.children.length - 1);
+            this._bindTouch(node, comp);
+            this._items.push(comp);
         }
     }
 
     /**
-     * 把被退回场景的物品（instanceId/type/assetId）按原始配置重新生成到 Items 容器并绑定点击。
-     * 异步加载期间若发生新的 buildBoard 或组件销毁，则放弃本次恢复结果。
+     * 把被退回场景的物品按原始配置重新生成到 items 容器末尾并绑定点击。
+     * 无原始配置记录时在舞台中部随机位置生成；异步期间若 rebuild/销毁则放弃本次恢复。
      */
-    public async restoreItems(items: { instanceId: string; type: string; assetId: string }[]): Promise<void> {
+    public async returnItemsToBoard(
+        items: { instanceId: string; type: string; assetId: string }[]
+    ): Promise<void> {
         if (!items || items.length === 0) return;
         const token = this._buildToken;
-        const pending: ContentConfig[] = [];
+        const host = this._resolveHost();
+        const container = host.container;
 
+        const pending: ContentConfig[] = [];
         for (const entry of items) {
+            if (container.getChildByName(entry.instanceId)) {
+                console.warn(`[BoardView] returnItemsToBoard 物品节点已存在：${entry.instanceId}`);
+                continue;
+            }
             const cfg = this._contentMap.get(entry.instanceId);
-            if (!cfg) {
-                console.warn(`[BoardView] restoreItems 找不到原始配置：${entry.instanceId}`);
-                continue;
+            if (cfg) {
+                pending.push(cfg);
+            } else {
+                pending.push({
+                    instanceId: entry.instanceId,
+                    type: entry.type,
+                    assetId: entry.assetId,
+                    x: Math.round((Math.random() - 0.5) * 440),
+                    y: Math.round(-450 + Math.random() * 520),
+                    scaleX: 1,
+                    scaleY: 1,
+                    angle: 0,
+                });
             }
-            if (this._itemsRoot?.getChildByName(entry.instanceId)) {
-                console.warn(`[BoardView] restoreItems 物品节点已存在：${entry.instanceId}`);
-                continue;
-            }
-            pending.push(cfg);
         }
         if (pending.length === 0) return;
 
-        const results = await Promise.all(pending.map((cfg) => this._createItemNode(cfg)));
+        const nodes = await Promise.all(pending.map((cfg) => this._createItemNode(cfg)));
         if (token !== this._buildToken || !this.isValid) {
-            for (const result of results) {
-                if (result.node) result.node.destroy();
+            for (const node of nodes) {
+                if (node) node.destroy();
             }
             return;
         }
 
-        const itemsRoot = this._itemsRoot;
-        if (!itemsRoot) {
-            for (const result of results) {
-                if (result.node) result.node.destroy();
-            }
-            return;
-        }
-
-        for (const result of results) {
-            if (!result.node) continue;
-            if (itemsRoot.getChildByName(result.instanceId)) {
-                result.node.destroy();
+        for (let i = 0; i < pending.length; i++) {
+            const node = nodes[i];
+            if (!node) continue;
+            const cfg = pending[i];
+            if (container.getChildByName(cfg.instanceId)) {
+                node.destroy();
                 continue;
             }
-            itemsRoot.addChild(result.node);
-            result.node.setSiblingIndex(itemsRoot.children.length - 1);
-            this._bindTouch(result.node, result.instanceId);
+            const comp = this._prepareItemNode(node, cfg);
+            container.addChild(node);
+            node.setSiblingIndex(container.children.length - 1);
+            this._bindTouch(node, comp);
+            this._items.push(comp);
         }
     }
 
-    private _ensureStage(): void {
-        if (this._stage && this._stage.isValid) return;
+    private _resolveHost(): { contentRoot: Node; bgSprite: Sprite | null; container: Node } {
+        let contentRoot = this.contentRoot;
+        let container = this.itemsContainer;
+        let bgSprite = this.bgSprite;
 
-        const stage = new Node('Stage');
-        stage.layer = Layers.Enum.UI_2D;
-        stage.addComponent(UITransform).setContentSize(BOARD_WIDTH, BOARD_HEIGHT);
-        this.node.addChild(stage);
-
-        const bg = new Node('Bg');
-        bg.layer = Layers.Enum.UI_2D;
-        bg.addComponent(UITransform).setContentSize(BOARD_WIDTH, BOARD_HEIGHT);
-        const bgSprite = bg.addComponent(Sprite);
-        stage.addChild(bg);
-
-        const items = new Node('Items');
-        items.layer = Layers.Enum.UI_2D;
-        items.addComponent(UITransform).setContentSize(BOARD_WIDTH, BOARD_HEIGHT);
-        stage.addChild(items);
-
-        this._stage = stage;
-        this._bgNode = bg;
-        this._bgSprite = bgSprite;
-        this._itemsRoot = items;
+        if (!contentRoot) {
+            const fallback = this._ensureFallbackNodes();
+            contentRoot = fallback.root;
+            bgSprite = bgSprite || fallback.bgSprite;
+            container = container || fallback.container;
+        }
+        if (!container) {
+            container = contentRoot.getChildByName('items');
+            if (!container) {
+                container = new Node('items');
+                container.layer = Layers.Enum.UI_2D;
+                contentRoot.addChild(container);
+            }
+        }
+        if (!bgSprite) {
+            bgSprite = contentRoot.getComponent(Sprite);
+        }
+        return { contentRoot, bgSprite, container };
     }
 
-    private _clearItems(): void {
-        const items = this._itemsRoot;
-        if (!items) return;
-        const oldChildren = [...items.children];
-        items.removeAllChildren();
+    private _ensureFallbackNodes(): { root: Node; bgSprite: Sprite; container: Node } {
+        if (!this._fallbackRoot || !this._fallbackRoot.isValid) {
+            const root = new Node('contentRoot');
+            root.layer = Layers.Enum.UI_2D;
+            root.addComponent(UITransform).setContentSize(BOARD_WIDTH, BOARD_HEIGHT);
+            this.node.addChild(root);
+
+            const bg = new Node('bg');
+            bg.layer = Layers.Enum.UI_2D;
+            bg.addComponent(UITransform).setContentSize(BOARD_WIDTH, BOARD_HEIGHT);
+            const sprite = bg.addComponent(Sprite);
+            root.addChild(bg);
+
+            const items = new Node('items');
+            items.layer = Layers.Enum.UI_2D;
+            items.addComponent(UITransform).setContentSize(BOARD_WIDTH, BOARD_HEIGHT);
+            root.addChild(items);
+
+            this._fallbackRoot = root;
+            this._fallbackBgSprite = sprite;
+            this._fallbackItems = items;
+        }
+        return {
+            root: this._fallbackRoot,
+            bgSprite: this._fallbackBgSprite!,
+            container: this._fallbackItems!,
+        };
+    }
+
+    private _clearItems(container: Node): void {
+        const oldChildren = [...container.children];
+        container.removeAllChildren();
         for (const child of oldChildren) {
-            this._unbindTouch(child);
             child.destroy();
         }
+        this._touchHandlers.clear();
+        this._items = [];
     }
 
     private async _loadBackgroundSprite(bg: string): Promise<SpriteFrame | null> {
@@ -187,33 +229,28 @@ export class BoardView extends Component {
         return null;
     }
 
-    private _applyBackground(frame: SpriteFrame | null): void {
-        const stage = this._stage;
-        const bgNode = this._bgNode;
-        const bgSprite = this._bgSprite;
-        if (!stage || !bgNode || !bgSprite) return;
-
-        bgSprite.spriteFrame = frame;
-        stage.setPosition(0, 0, 0);
-
-        if (!frame) {
-            stage.setScale(1, 1, 1);
-            return;
+    private _applyBackground(
+        contentRoot: Node,
+        bgSprite: Sprite | null,
+        frame: SpriteFrame | null,
+        bgPosX: number
+    ): void {
+        if (bgSprite) {
+            bgSprite.spriteFrame = frame;
         }
+        contentRoot.setPosition(bgPosX || 0, 0, 0);
 
-        const width = frame.originalSize?.width || frame.rect?.width || 0;
-        const height = frame.originalSize?.height || frame.rect?.height || 0;
+        const width = frame?.originalSize?.width || frame?.rect?.width || 0;
+        const height = frame?.originalSize?.height || frame?.rect?.height || 0;
         if (width > 0 && height > 0) {
-            const bgTransform = bgNode.getComponent(UITransform);
-            if (bgTransform) bgTransform.setContentSize(width, height);
             const scale = Math.min(BOARD_WIDTH / width, BOARD_HEIGHT / height);
-            stage.setScale(scale, scale, 1);
+            contentRoot.setScale(scale, scale, 1);
         } else {
-            stage.setScale(1, 1, 1);
+            contentRoot.setScale(1, 1, 1);
         }
     }
 
-    private async _createItemNode(entry: ContentConfig): Promise<ItemNodeResult> {
+    private async _createItemNode(entry: ContentConfig): Promise<Node | null> {
         let node: Node | null = null;
 
         for (const bundleName of ['assets_bundle', 'assets_items']) {
@@ -244,24 +281,20 @@ export class BoardView extends Component {
 
         if (!node) {
             console.warn(`[BoardView] 缺少物品资源：${entry.assetId}`);
-            return { node: null, instanceId: entry.instanceId };
+            return null;
         }
-
-        this._setupItemNode(node, entry);
-        return { node, instanceId: entry.instanceId };
+        return node;
     }
 
-    private _setupItemNode(node: Node, entry: ContentConfig): void {
+    private _prepareItemNode(node: Node, entry: ContentConfig): Part3Item {
         node.name = entry.instanceId;
         node.layer = Layers.Enum.UI_2D;
         node.setPosition(entry.x, entry.y, 0);
         node.setScale(entry.scaleX ?? 1, entry.scaleY ?? 1, 1);
         node.angle = entry.angle ?? 0;
 
-        const part3 = node.getComponent(Part3Item);
-        if (part3) {
-            part3.init(entry);
-        }
+        const part3 = node.getComponent(Part3Item) || node.addComponent(Part3Item);
+        part3.init(entry);
 
         // 原项目物品预制体根节点没有写 UITransform 尺寸，用子树中真实图片尺寸同步，保证根节点可被点击
         const rootTransform = node.getComponent(UITransform) || node.addComponent(UITransform);
@@ -269,6 +302,7 @@ export class BoardView extends Component {
         if (sizeSource && sizeSource !== rootTransform) {
             rootTransform.setContentSize(sizeSource.contentSize.width, sizeSource.contentSize.height);
         }
+        return part3;
     }
 
     /** 优先在子树（子节点）中找第一个有效尺寸的 UITransform，找不到再回退到根节点自身 */
@@ -288,9 +322,10 @@ export class BoardView extends Component {
         return null;
     }
 
-    private _bindTouch(node: Node, instanceId: string): void {
+    private _bindTouch(node: Node, comp: Part3Item): void {
         const handler = () => {
-            this.onItemClick?.(instanceId);
+            if (comp.collected) return;
+            this._onItemClick?.(comp);
         };
         node.on(Node.EventType.TOUCH_END, handler, this);
         this._touchHandlers.set(node, handler);

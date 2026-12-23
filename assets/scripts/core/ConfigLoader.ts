@@ -200,6 +200,19 @@ export class ConfigLoader {
         return found ? found.name : `物品#${type}`;
     }
 
+    /** 按分类编号取 itemtype 配置（含 name / icon）；找不到返回 undefined */
+    public static getItemType(type: string | number): ItemTypeConfig | undefined {
+        const numericType = typeof type === 'number' ? type : Number(type);
+        const found = this._itemTypes.get(numericType);
+        return found ? { ...found } : undefined;
+    }
+
+    /** 按物品素材 id（如 "103-2"）取 itemeffect.json 中的效果编号；找不到返回 undefined */
+    public static getItemEffect(id: string): number | undefined {
+        const found = this.itemEffects.find((item) => item.id === id);
+        return found ? found.effect : undefined;
+    }
+
     /** 按关卡编号取 levelconfig 条目 */
     public static getLevelSummary(levelId: number): LevelSummaryConfig | undefined {
         const summary = this._levelMap.get(levelId);

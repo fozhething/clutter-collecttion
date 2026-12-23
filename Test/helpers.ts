@@ -16,6 +16,8 @@ import {
     SpriteFrame,
     UITransform,
 } from 'cc';
+import { Part1Item } from '../assets/scripts/game/Part1Item';
+import { Part2Item } from '../assets/scripts/game/Part2Item';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -53,6 +55,7 @@ export interface NodeBuildSpec {
     slider?: boolean | Record<string, any>;
     progressBar?: boolean | Record<string, any>;
     editBox?: boolean | Record<string, any>;
+    components?: any[];
     children?: Record<string, NodeBuildSpec>;
 }
 
@@ -93,6 +96,11 @@ export function makeNodeTree(name: string, spec: NodeBuildSpec = {}): Node {
         const editBox = root.addComponent(EditBox as any) as any;
         if (typeof spec.editBox !== 'boolean') Object.assign(editBox, spec.editBox);
     }
+    if (spec.components) {
+        for (const ctor of spec.components) {
+            root.addComponent(ctor as any);
+        }
+    }
     if (spec.children) {
         for (const [childName, childSpec] of Object.entries(spec.children)) {
             root.addChild(makeNodeTree(childName, childSpec || {}));
@@ -125,6 +133,58 @@ export function makeSpriteFrame(sizeOrWidth: number | { width: number; height: n
 
 export function makeItemPrefab(name = 'Item', options: any = {}): any {
     return new (Prefab as any)(name, options);
+}
+
+/** 给节点挂载指定组件并返回组件实例（测试辅助） */
+export function attachComponent<T = any>(node: Node, ctor: new (...args: any[]) => T): T {
+    return node.addComponent(ctor as any) as T;
+}
+
+/** 模拟原版 prefab/item/Part1Item（供 GameLayer.setupSlots 默认加载） */
+export function makePart1ItemPrefab(): any {
+    return makeCustomPrefab('Part1Item', () => {
+        const root = makeNodeTree('Part1Item', {
+            components: [Part1Item],
+            children: {
+                ndInfo: {
+                    children: {
+                        btnFull: {},
+                        imgIcon: { sprite: true },
+                        labName: { label: '' },
+                        img01: {},
+                        labIndex: { label: '' },
+                        ndTask: {
+                            children: {
+                                ndLab: {
+                                    children: {
+                                        lab_1: { label: '' },
+                                        lab_2: { label: '' },
+                                        lab_3: { label: '' },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+                ndAd: {},
+            },
+        });
+        return root;
+    });
+}
+
+/** 模拟原版 prefab/item/Part2Item（供 GameLayer.setupSlots 默认加载） */
+export function makePart2ItemPrefab(): any {
+    return makeCustomPrefab('Part2Item', () => {
+        return makeNodeTree('Part2Item', {
+            components: [Part2Item],
+            children: {
+                ndInfo: { children: { img: { sprite: true } } },
+                ndAd: {},
+                ndHint: {},
+            },
+        });
+    });
 }
 
 /** 构造一个挂有指定脚本组件的模拟页面预制体 */
@@ -347,6 +407,16 @@ export function installDefaultBundleLoader(options: DefaultLoaderOptions = {}): 
         // ---------------- 资源包内通用 UI 预制体 ----------------
         if (type === Prefab && bundle === 'resources' && reqPath === 'common/prefab/notify') {
             finish(null, makeNotifyPrefab());
+            return;
+        }
+
+        // ---------------- 订单槽 / 暂存篮槽位预制体 ----------------
+        if (type === Prefab && bundle === 'assets_bundle' && reqPath === 'prefab/item/Part1Item') {
+            finish(null, makePart1ItemPrefab());
+            return;
+        }
+        if (type === Prefab && bundle === 'assets_bundle' && reqPath === 'prefab/item/Part2Item') {
+            finish(null, makePart2ItemPrefab());
             return;
         }
 

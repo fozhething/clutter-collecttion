@@ -293,6 +293,21 @@ export class Vec3 {
         this.y = y;
         this.z = z;
     }
+    clone() {
+        return new Vec3(this.x, this.y, this.z);
+    }
+}
+
+function applyTweenProps(target, props) {
+    if (!props) return;
+    for (const key of Object.keys(props)) {
+        const value = props[key];
+        if (value && typeof value === 'object' && 'x' in value && 'y' in value) {
+            target[key] = new Vec3(value.x, value.y, value.z ?? 0);
+        } else {
+            target[key] = value;
+        }
+    }
 }
 
 class TweenMock {
@@ -300,16 +315,57 @@ class TweenMock {
         this.target = target;
         this.steps = [];
     }
-    to(_duration, _props) {
-        this.steps.push(() => {});
+    to(_duration, props, options) {
+        this.steps.push(() => {
+            if (props) {
+                const keys = Object.keys(props);
+                const canInterpolate =
+                    options &&
+                    typeof options.onUpdate === 'function' &&
+                    keys.length > 0 &&
+                    keys.every((key) => typeof props[key] === 'number' && typeof this.target[key] === 'number');
+                if (canInterpolate) {
+                    const starts = {};
+                    for (const key of keys) starts[key] = this.target[key];
+                    for (const key of keys) this.target[key] = starts[key] + (props[key] - starts[key]) * 0.5;
+                    options.onUpdate();
+                    for (const key of keys) this.target[key] = props[key];
+                    options.onUpdate();
+                } else {
+                    applyTweenProps(this.target, props);
+                    if (options && typeof options.onUpdate === 'function') {
+                        options.onUpdate();
+                    }
+                }
+            } else if (options && typeof options.onUpdate === 'function') {
+                options.onUpdate();
+            }
+        });
         return this;
     }
-    by(_duration, _props) {
-        this.steps.push(() => {});
+    by(_duration, props) {
+        this.steps.push(() => {
+            if (!props) return;
+            for (const key of Object.keys(props)) {
+                const delta = props[key];
+                if (delta && typeof delta === 'object' && 'x' in delta && 'y' in delta) {
+                    const cur = this.target[key];
+                    if (cur && typeof cur === 'object') {
+                        this.target[key] = new Vec3((cur.x || 0) + (delta.x || 0), (cur.y || 0) + (delta.y || 0), (cur.z || 0) + (delta.z || 0));
+                    } else {
+                        this.target[key] = new Vec3(delta.x, delta.y, delta.z ?? 0);
+                    }
+                } else if (typeof delta === 'number' && typeof this.target[key] === 'number') {
+                    this.target[key] += delta;
+                } else {
+                    this.target[key] = delta;
+                }
+            }
+        });
         return this;
     }
     call(callback) {
-        this.steps.push(callback);
+        this.steps.push(() => callback());
         return this;
     }
     delay(_duration) {
@@ -371,7 +427,8 @@ export class Node {
         this.components = [];
         this.layer = 0;
         this.position = { x: 0, y: 0, z: 0 };
-        this.scale = { x: 1, y: 1, z: 1 };
+        this.scale = new Vec3(1, 1, 1);
+        this._worldPosition = null;
         this._angle = 0;
         this.active = true;
         this._destroyed = false;
@@ -400,6 +457,16 @@ export class Node {
         }
         child.parent = this;
         this.children.push(child);
+    }
+    setParent(parent) {
+        if (this.parent === parent) return;
+        if (this.parent) {
+            this.parent.removeChild(this);
+        }
+        this.parent = parent;
+        if (parent && !parent.children.includes(this)) {
+            parent.children.push(this);
+        }
     }
     insertChild(a, b) {
         let child = a;
@@ -444,17 +511,40 @@ export class Node {
         }
         return current;
     }
-    setPosition(x, y, z = 0) {
-        this.position = { x, y, z };
+    setPosition(x, y = 0, z = 0) {
+        if (x && typeof x === 'object') {
+            this.position = { x: x.x, y: x.y, z: x.z ?? 0 };
+        } else {
+            this.position = { x, y, z };
+        }
+        this._worldPosition = null;
     }
     getPosition() {
         return { ...this.position };
     }
+    getWorldPosition() {
+        if (this._worldPosition) {
+            return new Vec3(this._worldPosition.x, this._worldPosition.y, this._worldPosition.z);
+        }
+        return new Vec3(this.position.x, this.position.y, this.position.z || 0);
+    }
+    setWorldPosition(x, y = 0, z = 0) {
+        if (x && typeof x === 'object') {
+            this._worldPosition = new Vec3(x.x, x.y, x.z ?? 0);
+        } else {
+            this._worldPosition = new Vec3(x, y, z);
+        }
+        this.position = { x: this._worldPosition.x, y: this._worldPosition.y, z: this._worldPosition.z };
+    }
     setScale(x, y = 1, z = 1) {
-        this.scale = { x, y, z };
+        if (x && typeof x === 'object') {
+            this.scale = new Vec3(x.x, x.y, x.z ?? 1);
+        } else {
+            this.scale = new Vec3(x, y, z);
+        }
     }
     getScale() {
-        return { ...this.scale };
+        return { x: this.scale.x, y: this.scale.y, z: this.scale.z };
     }
     setSiblingIndex(index) {
         if (!this.parent) return;
@@ -547,7 +637,10 @@ function cloneNode(source) {
     const node = new Node(source.name);
     node.layer = source.layer;
     node.position = { ...source.position };
-    node.scale = { ...source.scale };
+    node.scale = new Vec3(source.scale.x, source.scale.y, source.scale.z);
+    node._worldPosition = source._worldPosition
+        ? new Vec3(source._worldPosition.x, source._worldPosition.y, source._worldPosition.z)
+        : null;
     node._angle = source._angle;
     node.active = source.active;
     for (const component of source.components) {

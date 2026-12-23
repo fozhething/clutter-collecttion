@@ -1,4 +1,4 @@
-import { _decorator, Component, Layers, Node, ResolutionPolicy, screen, UITransform, view } from 'cc';
+import { _decorator, Component, ResolutionPolicy, screen, view } from 'cc';
 import { AssetsManager } from './AssetsManager';
 import { AudioManager } from './AudioManager';
 import { ConfigLoader } from './ConfigLoader';
@@ -7,7 +7,6 @@ import { UserData } from './UserData';
 import { PlatformManager } from '../platform/PlatformManager';
 import { LayerManager } from '../ui/LayerManager';
 import { UIID } from '../ui/GameUIConfig';
-import { GameLayer } from '../layers/GameLayer';
 
 const { ccclass } = _decorator;
 
@@ -38,15 +37,8 @@ export class Root extends Component {
         AudioManager.instance.init(this.node);
         EventManager.instance.on(GameEvent.SETTING_CHANGED, this._onSettingChanged, this);
 
-        // 3. 初始化 UI 分层管理器并注册代码构建的 GameLayer 工厂
+        // 3. 初始化 UI 分层管理器（GameLayer 由 LayerManager 按 GameUIConfig 加载原版预制体）
         LayerManager.instance.init(this.node);
-        LayerManager.instance.registerFactory(UIID.GameLayer, () => {
-            const node = new Node('GameLayer');
-            node.layer = Layers.Enum.UI_2D;
-            node.addComponent(UITransform).setContentSize(DESIGN_WIDTH, DESIGN_HEIGHT);
-            node.addComponent(GameLayer);
-            return node;
-        });
         await LayerManager.instance.open(UIID.LoadingLayer);
     }
 

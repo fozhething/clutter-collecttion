@@ -1,9 +1,36 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { afterEach, beforeEach, test } from 'node:test';
 import { ConfigLoader, LevelConfig } from '../assets/scripts/core/ConfigLoader';
+import { EventManager, GameEvent } from '../assets/scripts/core/EventManager';
+import { UserData } from '../assets/scripts/core/UserData';
 import { GameModel } from '../assets/scripts/game/GameModel';
 import { installDefaultBundleLoader, resetMock } from './helpers';
+
+const TestTarget = {};
+
+beforeEach(() => {
+    resetMock();
+    UserData.instance.reset();
+    EventManager.instance.targetOff(TestTarget);
+});
+
+afterEach(() => {
+    EventManager.instance.targetOff(TestTarget);
+});
+
+function makeContent(type: string, count: number, prefix = ''): any[] {
+    return Array.from({ length: count }, (_v, i) => ({
+        instanceId: `${prefix}${type}-${i}#${i}`,
+        type,
+        assetId: `${type}-${i + 1}`,
+        x: i * 10,
+        y: -i * 10,
+        scaleX: 1,
+        scaleY: 1,
+        angle: 0,
+    }));
+}
 
 function makeLevel(overrides: Record<string, any> = {}): LevelConfig {
     return {
@@ -29,656 +56,522 @@ function makeLevel(overrides: Record<string, any> = {}): LevelConfig {
     };
 }
 
-function makeClosureConfig(overrides: Record<string, any> = {}): LevelConfig {
-    return makeLevel({
-        levelId: 90,
-        levelName: '闭环测试',
-        activeOrderSlots: 1,
-        basketCapacity: 1,
-        orders: [
-            { type: '1', count: 1 },
-            { type: '2', count: 1 },
-        ],
-        content: [
-            { instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0, scaleX: 1, scaleY: 1, angle: 0 },
-            { instanceId: '2-1#1', type: '2', assetId: '2-1', x: 0, y: 0, scaleX: 1, scaleY: 1, angle: 0 },
-            { instanceId: '3-1#2', type: '3', assetId: '3-1', x: 0, y: 0, scaleX: 1, scaleY: 1, angle: 0 },
-        ],
-        ...overrides,
-    });
-}
+// ===================== 初始化与槽位填充 =====================
 
-// ===================== 基础初始化 =====================
-
-test('initLevel 用归一化配置创建订单队列、当前订单、空篮子与运行状态', () => {
+test('initLevel：初始化槽位模型、默认解锁数量、棋盘物品、阈值与状态并派发 LEVEL_INIT_DONE', () => {
     const model = new GameModel();
+    const initEvents: any[] = [];
+    EventManager.instance.on(GameEvent.LEVEL_INIT_DONE, (...args: any[]) => initEvents.push(args), TestTarget);
+
     model.initLevel(makeLevel());
 
     assert.equal(model.levelId, 1);
     assert.equal(model.levelName, '测试关');
+    assert.equal(model.levelConfig?.levelId, 1);
     assert.equal(model.status, 'playing');
-    assert.equal(model.activeOrderSlots, 2);
-    assert.equal(model.basketCapacity, 5);
-
-    assert.deepEqual(model.orderQueue, [
-        { type: '101', targetCount: 2, collectedCount: 0 },
-        { type: '102', targetCount: 1, collectedCount: 0 },
-        { type: '103', targetCount: 1, collectedCount: 0 },
-    ]);
-    assert.equal(model.currentOrder, model.orderQueue[0]);
-    assert.equal(model.currentOrder?.type, '101');
-    assert.equal(model.currentOrder?.targetCount, 2);
-    assert.equal(model.currentOrder?.collectedCount, 0);
-    assert.deepEqual(model.basketItems, []);
-    assert.equal(model.getEmptyBasketSlotCount(), 5);
-    assert.equal(model.boardItems.length, 4);
-});
-
-test('每次 initLevel 都重新创建可变数据，上一关的计数、篮子和队列不会残留', () => {
-    const model = new GameModel();
-    model.initLevel(makeLevel());
-
-    const firstQueue = model.orderQueue;
-    model.currentOrder!.collectedCount = 2;
-    model.basketItems.push({ instanceId: '1-1#0', type: '1', assetId: '1-1' });
-    model.boardItems.pop();
-    model.orderQueue.push({ type: 'ghost', targetCount: 1, collectedCount: 0 });
-
-    const second = makeLevel({
-        levelId: 2,
-        levelName: '第二关',
-        orders: [
-            { type: '621', count: 4 },
-            { type: '101', count: 4 },
-        ],
-        content: [{ instanceId: '621-1#0', type: '621', assetId: '621-1', x: 1, y: 2 }],
+    assert.equal(model.allOrders.length, 3);
+    assert.deepEqual(model.allOrders[0], { type: '101', count: 2 });
+    assert.equal(model.nextOrderIndex, 2);
+    assert.equal(model.unlockedOrderSlots, 2);
+    assert.equal(model.unlockedBasketSlots, 5);
+    assert.equal(model.activeOrders.length, 3);
+    assert.ok(model.activeOrders[0]);
+    assert.ok(model.activeOrders[1]);
+    assert.equal(model.activeOrders[2], null);
+    assert.deepEqual(model.activeOrders[0], {
+        type: '101',
+        targetCount: 2,
+        collectedCount: 0,
+        completed: false,
     });
-    model.initLevel(second);
-
-    assert.notEqual(model.orderQueue, firstQueue);
-    assert.equal(model.orderQueue.length, 2);
-    assert.ok(model.orderQueue.every((order) => order.collectedCount === 0));
-    assert.equal(model.orderQueue[0].type, '621');
-    assert.equal(model.currentOrder, model.orderQueue[0]);
-    assert.equal(model.levelId, 2);
-    assert.equal(model.levelName, '第二关');
-    assert.deepEqual(model.basketItems, []);
-    assert.equal(model.getEmptyBasketSlotCount(), 5);
-    assert.deepEqual(
-        model.boardItems.map((item) => item.instanceId),
-        ['621-1#0']
-    );
-});
-
-test('重复进入同一关不会叠加订单、篮子物品或棋盘物品', () => {
-    const model = new GameModel();
-    const config = makeLevel();
-
-    model.initLevel(config);
-    model.currentOrder!.collectedCount = 1;
-    model.basketItems.push({ instanceId: '1-1#0', type: '1', assetId: '1-1' });
-    model.boardItems.pop();
-    const previousQueue = model.orderQueue;
-
-    model.initLevel(config);
-
-    assert.notEqual(model.orderQueue, previousQueue);
-    assert.equal(model.orderQueue.length, 3);
-    assert.ok(model.orderQueue.every((order) => order.collectedCount === 0));
+    assert.deepEqual(model.activeOrders[1], {
+        type: '102',
+        targetCount: 1,
+        collectedCount: 0,
+        completed: false,
+    });
     assert.deepEqual(model.basketItems, []);
     assert.equal(model.boardItems.length, 4);
-    assert.equal(model.getEmptyBasketSlotCount(), 5);
+    assert.equal(model.remainingSceneItems, 4);
+    assert.equal(model.threeStarTime, 90);
+    assert.equal(model.twoStarTime, 150);
+    assert.equal(model.elapsedSeconds, 0);
+    assert.equal(model.isPaused, false);
+    assert.equal(model.isSettled, false);
+    assert.equal(model.reviveCount, 0);
+    assert.equal(initEvents.length, 1);
+    assert.equal(initEvents[0][0], model);
 });
 
-test('initLevel 不修改传入的配置对象，模型数据与配置解耦', () => {
+test('initLevel 使用真实第 1 关：25 件物品、2 个初始订单槽、阈值 90/150', async () => {
+    resetMock();
+    installDefaultBundleLoader();
+    const config = await ConfigLoader.loadLevel(1);
+    const model = new GameModel();
+    model.initLevel(config);
+
+    assert.equal(model.boardItems.length, 25);
+    assert.equal(model.remainingSceneItems, 25);
+    assert.equal(model.allOrders.length, 5);
+    assert.equal(model.nextOrderIndex, 2);
+    assert.equal(model.activeOrders[0]?.type, '422');
+    assert.equal(model.activeOrders[1]?.type, '376');
+    assert.equal(model.activeOrders[2], null);
+    assert.equal(model.threeStarTime, 90);
+    assert.equal(model.twoStarTime, 150);
+});
+
+test('重复 initLevel 不残留上一关数据，且订单对象与配置解耦', () => {
     const config = makeLevel();
     const snapshot = JSON.parse(JSON.stringify(config));
     const model = new GameModel();
-
     model.initLevel(config);
-    model.orderQueue[0].targetCount = 100;
-    model.orderQueue.push({ type: 'ghost', targetCount: 1, collectedCount: 0 });
-    model.levelName = '被改写';
-    model.boardItems[0].instanceId = 'changed';
+    const firstQueue = model.activeOrders;
+    model.activeOrders[0]!.collectedCount = 2;
+    model.basketItems.push({ instanceId: 'x#0', type: 'x', assetId: 'x-1' });
+    model.boardItems.pop();
+    model.elapsedSeconds = 50;
+    model.isPaused = true;
+    model.isSettled = true;
+    model.reviveCount = 3;
+    model.unlockedOrderSlots = 3;
+    model.unlockedBasketSlots = 7;
 
+    model.initLevel(makeLevel({ levelId: 2, levelName: '第二关', orders: [{ type: '621', count: 4 }], content: makeContent('621', 2) }));
+
+    assert.notEqual(model.activeOrders, firstQueue);
+    assert.equal(model.levelId, 2);
+    assert.equal(model.activeOrders[0]?.type, '621');
+    assert.equal(model.activeOrders[1], null);
+    assert.equal(model.activeOrders[2], null);
+    assert.equal(model.nextOrderIndex, 1);
+    assert.equal(model.unlockedOrderSlots, 2);
+    assert.equal(model.unlockedBasketSlots, 5);
+    assert.deepEqual(model.basketItems, []);
+    assert.equal(model.boardItems.length, 2);
+    assert.equal(model.remainingSceneItems, 2);
+    assert.equal(model.elapsedSeconds, 0);
+    assert.equal(model.isPaused, false);
+    assert.equal(model.isSettled, false);
+    assert.equal(model.reviveCount, 0);
     assert.deepEqual(config, snapshot);
-    assert.equal(config.orders[0].count, 2);
 });
 
-test('orders 为空时 currentOrder 为 null，其余状态正常初始化', () => {
-    const model = new GameModel();
-    model.initLevel(makeLevel({ orders: [], content: [] }));
-
-    assert.deepEqual(model.orderQueue, []);
-    assert.equal(model.currentOrder, null);
-    assert.equal(model.status, 'playing');
-    assert.equal(model.getEmptyBasketSlotCount(), 5);
-});
-
-test('配置缺少 orders 数组时不抛错，按空队列处理', () => {
-    const model = new GameModel();
-    const config = makeLevel();
-    delete (config as any).orders;
-    model.initLevel(config as any);
-
-    assert.deepEqual(model.orderQueue, []);
-    assert.equal(model.currentOrder, null);
-    assert.equal(model.basketCapacity, 5);
-});
-
-test('initLevel 传入空配置时抛出明确错误', () => {
+test('initLevel 传入空配置抛出明确错误', () => {
     const model = new GameModel();
     assert.throws(() => model.initLevel(null as any), /需要有效的关卡配置/);
     assert.throws(() => model.initLevel(undefined as any), /需要有效的关卡配置/);
 });
 
-test('getEmptyBasketSlotCount 在篮子装满或超出容量时最小为 0', () => {
+test('tick：仅进行中、未暂停、未结算且 dt>0 时累加', () => {
     const model = new GameModel();
-    model.initLevel(makeLevel({ basketCapacity: 2 }));
-
-    model.basketItems.push({ instanceId: 'a', type: '1', assetId: '1-1' });
-    assert.equal(model.getEmptyBasketSlotCount(), 1);
-
-    model.basketItems.push({ instanceId: 'b', type: '2', assetId: '2-1' });
-    assert.equal(model.getEmptyBasketSlotCount(), 0);
-
-    model.basketItems.push({ instanceId: 'c', type: '3', assetId: '3-1' });
-    assert.equal(model.getEmptyBasketSlotCount(), 0);
-});
-
-test('新建的 GameModel 默认状态为 idle 且数据为空', () => {
-    const model = new GameModel();
-
-    assert.equal(model.status, 'idle');
-    assert.equal(model.levelId, 0);
-    assert.equal(model.levelName, '');
-    assert.equal(model.currentOrder, null);
-    assert.equal(model.activeOrderSlots, 0);
-    assert.equal(model.basketCapacity, 0);
-    assert.deepEqual(model.orderQueue, []);
-    assert.deepEqual(model.basketItems, []);
-    assert.deepEqual(model.boardItems, []);
-    assert.equal(model.getEmptyBasketSlotCount(), 0);
-});
-
-// ===================== 第二阶段：点击与收集闭环 =====================
-
-test('initLevel 把 content 复制到 boardItems，修改模型物品不影响入参配置', () => {
-    const config = makeClosureConfig();
-    const model = new GameModel();
-    model.initLevel(config);
-
-    assert.deepEqual(model.boardItems, [
-        { instanceId: '1-1#0', type: '1', assetId: '1-1' },
-        { instanceId: '2-1#1', type: '2', assetId: '2-1' },
-        { instanceId: '3-1#2', type: '3', assetId: '3-1' },
-    ]);
-    assert.notEqual(model.boardItems, config.content);
-    assert.notEqual(model.boardItems[0], config.content[0]);
-
-    model.boardItems[0].instanceId = 'changed';
-    model.boardItems[0].type = 'changed';
-    model.boardItems.pop();
-
-    assert.equal(config.content.length, 3);
-    assert.equal(config.content[0].instanceId, '1-1#0');
-    assert.equal(config.content[0].type, '1');
-});
-
-test('点击匹配激活订单的物品：返回 order、移除棋盘物品并累加计数', () => {
-    const model = new GameModel();
-    model.initLevel(
-        makeClosureConfig({
-            orders: [{ type: '1', count: 2 }],
-            content: [
-                { instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0 },
-                { instanceId: '1-2#1', type: '1', assetId: '1-2', x: 0, y: 0 },
-            ],
-        })
-    );
-
-    const result = model.clickItem('1-1#0');
-
-    assert.equal(result.target, 'order');
-    assert.deepEqual(result.item, { instanceId: '1-1#0', type: '1', assetId: '1-1' });
-    assert.equal(model.orderQueue[0].collectedCount, 1);
-    assert.equal(model.status, 'playing');
-    assert.equal(result.status, 'playing');
-    assert.deepEqual(result.completedOrderTypes, []);
-    assert.deepEqual(result.consumedFromBasket, []);
-    assert.deepEqual(
-        model.boardItems.map((item) => item.instanceId),
-        ['1-2#1']
-    );
-});
-
-test('点击不匹配激活订单的物品进入暂存篮：返回 basket，篮空槽减少', () => {
-    const model = new GameModel();
-    model.initLevel(makeClosureConfig());
-
-    const result = model.clickItem('3-1#2');
-
-    assert.equal(result.target, 'basket');
-    assert.equal(result.status, 'playing');
-    assert.deepEqual(result.item, { instanceId: '3-1#2', type: '3', assetId: '3-1' });
-    assert.deepEqual(model.basketItems, [{ instanceId: '3-1#2', type: '3', assetId: '3-1' }]);
-    assert.equal(model.getEmptyBasketSlotCount(), 0);
-    assert.deepEqual(result.completedOrderTypes, []);
-    assert.deepEqual(result.consumedFromBasket, []);
-    assert.equal(model.boardItems.some((item) => item.instanceId === '3-1#2'), false);
-});
-
-test('篮满后点击不匹配物品判负，物品仍从棋盘移除，之后任何点击不再改数据', () => {
-    const model = new GameModel();
-    model.initLevel(makeClosureConfig());
-
-    assert.equal(model.clickItem('3-1#2').target, 'basket');
-    const failResult = model.clickItem('2-1#1');
-
-    assert.equal(failResult.target, 'none');
-    assert.equal(failResult.status, 'fail');
-    assert.deepEqual(failResult.item, { instanceId: '2-1#1', type: '2', assetId: '2-1' });
-    assert.deepEqual(failResult.completedOrderTypes, []);
-    assert.deepEqual(failResult.consumedFromBasket, []);
-    assert.equal(model.status, 'fail');
-    assert.deepEqual(model.basketItems, [{ instanceId: '3-1#2', type: '3', assetId: '3-1' }]);
-    assert.deepEqual(
-        model.boardItems.map((item) => item.instanceId),
-        ['1-1#0']
-    );
-
-    const snapshot = JSON.stringify({
-        boardItems: model.boardItems,
-        basketItems: model.basketItems,
-        orderQueue: model.orderQueue,
-        currentOrder: model.currentOrder,
-        status: model.status,
-    });
-
-    const afterFail = model.clickItem('1-1#0');
-    assert.equal(afterFail.target, 'none');
-    assert.equal(afterFail.item, null);
-    assert.equal(afterFail.status, 'fail');
-    assert.deepEqual(afterFail.completedOrderTypes, []);
-    assert.deepEqual(afterFail.consumedFromBasket, []);
-    assert.equal(
-        JSON.stringify({
-            boardItems: model.boardItems,
-            basketItems: model.basketItems,
-            orderQueue: model.orderQueue,
-            currentOrder: model.currentOrder,
-            status: model.status,
-        }),
-        snapshot
-    );
-});
-
-test('点击不存在的 instanceId：返回无效结果且不改变模型数据', () => {
-    const model = new GameModel();
-    model.initLevel(makeClosureConfig());
-    const snapshot = JSON.stringify({
-        boardItems: model.boardItems,
-        basketItems: model.basketItems,
-        orderQueue: model.orderQueue,
-        currentOrder: model.currentOrder,
-        status: model.status,
-    });
-
-    const result = model.clickItem('not-exist');
-
-    assert.equal(result.target, 'none');
-    assert.equal(result.item, null);
-    assert.equal(result.status, 'playing');
-    assert.deepEqual(result.completedOrderTypes, []);
-    assert.deepEqual(result.consumedFromBasket, []);
-    assert.equal(
-        JSON.stringify({
-            boardItems: model.boardItems,
-            basketItems: model.basketItems,
-            orderQueue: model.orderQueue,
-            currentOrder: model.currentOrder,
-            status: model.status,
-        }),
-        snapshot
-    );
-});
-
-test('订单完成后从队列移除、currentOrder 指向下一单，队列清空时判胜', () => {
-    const model = new GameModel();
-    model.initLevel(
-        makeClosureConfig({
-            basketCapacity: 2,
-            orders: [
-                { type: '1', count: 1 },
-                { type: '2', count: 1 },
-            ],
-            content: [
-                { instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0 },
-                { instanceId: '2-1#1', type: '2', assetId: '2-1', x: 0, y: 0 },
-            ],
-        })
-    );
-
-    const first = model.clickItem('1-1#0');
-    assert.equal(first.target, 'order');
-    assert.deepEqual(first.completedOrderTypes, ['1']);
-    assert.equal(first.status, 'playing');
-    assert.deepEqual(
-        model.orderQueue.map((order) => order.type),
-        ['2']
-    );
-    assert.equal(model.currentOrder, model.orderQueue[0]);
-    assert.equal(model.currentOrder?.type, '2');
-    assert.equal(model.status, 'playing');
-
-    const second = model.clickItem('2-1#1');
-    assert.equal(second.target, 'order');
-    assert.deepEqual(second.completedOrderTypes, ['2']);
-    assert.equal(second.status, 'win');
-    assert.deepEqual(model.orderQueue, []);
-    assert.equal(model.currentOrder, null);
-    assert.equal(model.status, 'win');
-    assert.deepEqual(model.boardItems, []);
-});
-
-test('多订单槽：匹配第二个激活订单也能交付，完成第一个后下一单补位', () => {
-    const model = new GameModel();
-    model.initLevel(
-        makeClosureConfig({
-            activeOrderSlots: 2,
-            basketCapacity: 2,
-            orders: [
-                { type: '1', count: 1 },
-                { type: '2', count: 1 },
-                { type: '3', count: 1 },
-            ],
-        })
-    );
-
-    assert.deepEqual(
-        model.getActiveOrders().map((order) => order.type),
-        ['1', '2']
-    );
-
-    const secondOrderResult = model.clickItem('2-1#1');
-    assert.equal(secondOrderResult.target, 'order');
-    assert.deepEqual(secondOrderResult.completedOrderTypes, ['2']);
-    assert.equal(secondOrderResult.status, 'playing');
-    assert.deepEqual(
-        model.orderQueue.map((order) => order.type),
-        ['1', '3']
-    );
-    assert.equal(model.currentOrder?.type, '1');
-    assert.deepEqual(
-        model.getActiveOrders().map((order) => order.type),
-        ['1', '3']
-    );
-
-    const firstOrderResult = model.clickItem('1-1#0');
-    assert.deepEqual(firstOrderResult.completedOrderTypes, ['1']);
-    assert.equal(firstOrderResult.status, 'playing');
-    assert.deepEqual(
-        model.orderQueue.map((order) => order.type),
-        ['3']
-    );
-    assert.equal(model.currentOrder?.type, '3');
-    assert.deepEqual(
-        model.getActiveOrders().map((order) => order.type),
-        ['3']
-    );
-});
-
-test('新订单补位自动抵扣篮子物品并连续完成直至胜利', () => {
-    const model = new GameModel();
-    model.initLevel(makeClosureConfig());
-
-    assert.equal(model.clickItem('2-1#1').target, 'basket');
-    assert.deepEqual(model.basketItems, [{ instanceId: '2-1#1', type: '2', assetId: '2-1' }]);
-
-    const result = model.clickItem('1-1#0');
-
-    assert.equal(result.target, 'order');
-    assert.deepEqual(result.completedOrderTypes, ['1', '2']);
-    assert.deepEqual(result.consumedFromBasket, [{ instanceId: '2-1#1', type: '2', assetId: '2-1' }]);
-    assert.equal(result.status, 'win');
-    assert.equal(model.status, 'win');
-    assert.deepEqual(model.basketItems, []);
-    assert.deepEqual(model.orderQueue, []);
-    assert.equal(model.currentOrder, null);
-    assert.equal(model.getEmptyBasketSlotCount(), 1);
-});
-
-test('连续自动抵扣：篮中多个物品依次满足后续订单，completedOrderTypes 连续记录直至 win', () => {
-    const model = new GameModel();
-    model.initLevel(
-        makeClosureConfig({
-            basketCapacity: 2,
-            orders: [
-                { type: '1', count: 1 },
-                { type: '2', count: 1 },
-                { type: '3', count: 1 },
-            ],
-        })
-    );
-
-    assert.equal(model.clickItem('2-1#1').target, 'basket');
-    assert.equal(model.clickItem('3-1#2').target, 'basket');
-    assert.deepEqual(
-        model.basketItems.map((item) => item.instanceId),
-        ['2-1#1', '3-1#2']
-    );
-
-    const result = model.clickItem('1-1#0');
-
-    assert.equal(result.target, 'order');
-    assert.deepEqual(result.completedOrderTypes, ['1', '2', '3']);
-    assert.deepEqual(result.consumedFromBasket, [
-        { instanceId: '2-1#1', type: '2', assetId: '2-1' },
-        { instanceId: '3-1#2', type: '3', assetId: '3-1' },
-    ]);
-    assert.equal(result.status, 'win');
-    assert.equal(model.status, 'win');
-    assert.deepEqual(model.basketItems, []);
-    assert.deepEqual(model.orderQueue, []);
-    assert.equal(model.currentOrder, null);
-});
-
-test('篮子容量为 0 时点击不匹配物品直接判负', () => {
-    const model = new GameModel();
-    model.initLevel(
-        makeClosureConfig({
-            basketCapacity: 0,
-            orders: [{ type: '1', count: 1 }],
-            content: [
-                { instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0 },
-                { instanceId: '3-1#1', type: '3', assetId: '3-1', x: 0, y: 0 },
-            ],
-        })
-    );
-
-    const result = model.clickItem('3-1#1');
-
-    assert.equal(result.target, 'none');
-    assert.equal(result.status, 'fail');
-    assert.deepEqual(result.item, { instanceId: '3-1#1', type: '3', assetId: '3-1' });
-    assert.equal(model.status, 'fail');
-    assert.deepEqual(model.basketItems, []);
-    assert.equal(model.getEmptyBasketSlotCount(), 0);
-    assert.equal(model.orderQueue[0].collectedCount, 0);
-    assert.deepEqual(
-        model.boardItems.map((item) => item.instanceId),
-        ['1-1#0']
-    );
-});
-
-test('win 后任何点击返回 item 为 null 且不再改数据', () => {
-    const model = new GameModel();
-    model.initLevel(makeClosureConfig());
-    model.clickItem('2-1#1');
-    model.clickItem('1-1#0');
-    assert.equal(model.status, 'win');
-
-    const snapshot = JSON.stringify({
-        boardItems: model.boardItems,
-        basketItems: model.basketItems,
-        orderQueue: model.orderQueue,
-        currentOrder: model.currentOrder,
-        status: model.status,
-    });
-
-    const result = model.clickItem('3-1#2');
-    assert.equal(result.target, 'none');
-    assert.equal(result.item, null);
-    assert.equal(result.status, 'win');
-    assert.deepEqual(result.completedOrderTypes, []);
-    assert.deepEqual(result.consumedFromBasket, []);
-    assert.equal(
-        JSON.stringify({
-            boardItems: model.boardItems,
-            basketItems: model.basketItems,
-            orderQueue: model.orderQueue,
-            currentOrder: model.currentOrder,
-            status: model.status,
-        }),
-        snapshot
-    );
-});
-
-test('getActiveOrders 在槽位多于订单数、订单清空或槽位为 0 时返回合理切片', () => {
-    const model = new GameModel();
-    model.initLevel(
-        makeClosureConfig({
-            activeOrderSlots: 5,
-            basketCapacity: 2,
-            orders: [
-                { type: '1', count: 1 },
-                { type: '2', count: 1 },
-            ],
-            content: [
-                { instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0 },
-                { instanceId: '2-1#1', type: '2', assetId: '2-1', x: 0, y: 0 },
-            ],
-        })
-    );
-
-    assert.deepEqual(
-        model.getActiveOrders().map((order) => order.type),
-        ['1', '2']
-    );
-
-    model.clickItem('1-1#0');
-    model.clickItem('2-1#1');
-    assert.equal(model.status, 'win');
-    assert.deepEqual(model.getActiveOrders(), []);
-
-    const zeroSlotModel = new GameModel();
-    zeroSlotModel.initLevel(
-        makeClosureConfig({
-            activeOrderSlots: 0,
-            orders: [
-                { type: '1', count: 1 },
-                { type: '2', count: 1 },
-            ],
-        })
-    );
-    assert.deepEqual(
-        zeroSlotModel.getActiveOrders().map((order) => order.type),
-        ['1']
-    );
-});
-
-test('使用 ConfigLoader.loadLevel(1) 归一化结果初始化模型：5 条订单、25 个唯一 instanceId 物品', async () => {
-    resetMock();
-    installDefaultBundleLoader();
-
-    const config = await ConfigLoader.loadLevel(1);
-    const model = new GameModel();
-    model.initLevel(config);
-
-    assert.equal(model.orderQueue.length, 5);
-    assert.equal(model.currentOrder?.type, '422');
-    assert.equal(model.boardItems.length, 25);
-    assert.equal(new Set(model.boardItems.map((item) => item.instanceId)).size, 25);
-    assert.equal(model.basketCapacity, 5);
-    assert.equal(model.activeOrderSlots, 2);
-});
-
-// ===================== 第五阶段：计时、星级、暂停、结算与复活 =====================
-
-test('initLevel 初始化计时/暂停/结算/复活计数与星级阈值（按物品数计算并受下限约束）', async () => {
-    const model = new GameModel();
-    model.elapsedSeconds = 99;
-    model.isPaused = true;
-    model.isSettled = true;
-    model.reviveCount = 4;
     model.initLevel(makeLevel());
-    assert.equal(model.elapsedSeconds, 0);
-    assert.equal(model.isPaused, false);
-    assert.equal(model.isSettled, false);
-    assert.equal(model.reviveCount, 0);
-    // 4 件物品：8.8→9 与 14 均被下限抬高
-    assert.equal(model.threeStarTime, 90);
-    assert.equal(model.twoStarTime, 150);
-
-    // 真实第 1 关 25 件：55 与 87.5 同样被下限约束
-    resetMock();
-    installDefaultBundleLoader();
-    const config = await ConfigLoader.loadLevel(1);
-    model.initLevel(config);
-    assert.equal(model.boardItems.length, 25);
-    assert.equal(model.threeStarTime, 90);
-    assert.equal(model.twoStarTime, 150);
-
-    // 100 件物品：220 / 350
-    const many = makeLevel({
-        content: Array.from({ length: 100 }, (_v, i) => ({
-            instanceId: `1-${i}#${i}`,
-            type: '1',
-            assetId: '1-1',
-            x: 0,
-            y: 0,
-        })),
-    });
-    model.initLevel(many);
-    assert.equal(model.threeStarTime, 220);
-    assert.equal(model.twoStarTime, 350);
-});
-
-test('tick：仅在进行中、未暂停、未结算且 dt>0 时累加计时', () => {
-    const model = new GameModel();
-    model.initLevel(makeClosureConfig());
-
     model.tick(1.5);
     model.tick(2);
     assert.equal(model.elapsedSeconds, 3.5);
     model.tick(0);
     model.tick(-5);
     assert.equal(model.elapsedSeconds, 3.5);
-
     model.isPaused = true;
     model.tick(10);
     assert.equal(model.elapsedSeconds, 3.5);
     model.isPaused = false;
-    model.tick(1);
-    assert.equal(model.elapsedSeconds, 4.5);
-
     model.isSettled = true;
     model.tick(10);
-    assert.equal(model.elapsedSeconds, 4.5);
+    assert.equal(model.elapsedSeconds, 3.5);
     model.isSettled = false;
     model.status = 'fail';
     model.tick(10);
-    assert.equal(model.elapsedSeconds, 4.5);
+    assert.equal(model.elapsedSeconds, 3.5);
 });
 
-test('calculateStars：等于阈值时分别为 3 星 / 2 星，超过二星阈值为 1 星', () => {
+test('fillOrderSlot：按顺序填充指定槽位，订单用尽后置空并返回 null', () => {
     const model = new GameModel();
-    model.initLevel(makeClosureConfig());
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '1', count: 1 },
+                { type: '2', count: 1 },
+                { type: '3', count: 2 },
+                { type: '4', count: 1 },
+            ],
+        })
+    );
+    assert.equal(model.nextOrderIndex, 2);
+
+    const third = model.fillOrderSlot(2);
+    assert.deepEqual(third, { type: '3', targetCount: 2, collectedCount: 0, completed: false });
+    assert.equal(model.activeOrders[2], third);
+    assert.equal(model.nextOrderIndex, 3);
+
+    const fourth = model.fillOrderSlot(0);
+    assert.deepEqual(fourth, { type: '4', targetCount: 1, collectedCount: 0, completed: false });
+    assert.equal(model.activeOrders[0], fourth);
+    assert.equal(model.nextOrderIndex, 4);
+
+    assert.equal(model.fillOrderSlot(1), null);
+    assert.equal(model.activeOrders[1], null);
+    assert.equal(model.fillOrderSlot(2), null);
+    assert.equal(model.activeOrders[2], null);
+});
+
+// ===================== handleSceneItemClick =====================
+
+test('handleSceneItemClick 匹配激活订单：移除棋盘、计数/完成、派发事件且不自动补位', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '1', count: 2 },
+                { type: '2', count: 1 },
+            ],
+            content: [
+                { instanceId: 'a#0', type: '1', assetId: '1-1', x: 0, y: 0 },
+                { instanceId: 'b#1', type: '1', assetId: '1-2', x: 0, y: 0 },
+                { instanceId: 'c#2', type: '2', assetId: '2-1', x: 0, y: 0 },
+            ],
+        })
+    );
+    const collectedEvents: any[] = [];
+    const completedEvents: any[] = [];
+    EventManager.instance.on(GameEvent.ITEM_COLLECTED_TO_ORDER, (...a: any[]) => collectedEvents.push(a), TestTarget);
+    EventManager.instance.on(GameEvent.ORDER_COMPLETED, (...a: any[]) => completedEvents.push(a), TestTarget);
+
+    const first = model.handleSceneItemClick({ instanceId: 'a#0' });
+    assert.deepEqual(first, { target: 'order', slotIndex: 0 });
+    assert.equal(model.activeOrders[0]!.collectedCount, 1);
+    assert.equal(model.activeOrders[0]!.completed, false);
+    assert.equal(model.boardItems.length, 2);
+    assert.equal(model.remainingSceneItems, 2);
+    assert.equal(collectedEvents.length, 1);
+    assert.equal(collectedEvents[0][0], 0);
+    assert.equal(collectedEvents[0][1], model.activeOrders[0]);
+    assert.equal(collectedEvents[0][2].instanceId, 'a#0');
+    assert.equal(completedEvents.length, 0);
+
+    const second = model.handleSceneItemClick({ instanceId: 'b#1' });
+    assert.deepEqual(second, { target: 'order', slotIndex: 0 });
+    assert.equal(model.activeOrders[0]!.collectedCount, 2);
+    assert.equal(model.activeOrders[0]!.completed, true);
+    assert.equal(completedEvents.length, 1);
+    assert.equal(completedEvents[0][0], 0);
+    assert.equal(completedEvents[0][1], model.activeOrders[0]);
+    // 不自动补位：仍保留已完成订单，nextOrderIndex 不变
+    assert.equal(model.activeOrders[0]!.completed, true);
+    assert.equal(model.nextOrderIndex, 2);
+
+    // 第二个激活槽也能匹配
+    const third = model.handleSceneItemClick({ instanceId: 'c#2' });
+    assert.deepEqual(third, { target: 'order', slotIndex: 1 });
+    assert.equal(model.activeOrders[1]!.completed, true);
+    assert.equal(completedEvents.length, 2);
+});
+
+test('handleSceneItemClick 不匹配订单：进入暂存篮、派发 ITEM_ADDED_TO_BASKET，放满最后一个槽立即 BASKET_FULL', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeLevel({
+            orders: [{ type: '1', count: 1 }],
+            content: makeContent('9', 4),
+        })
+    );
+    model.unlockedBasketSlots = 2;
+    const addedEvents: any[] = [];
+    let basketFullCount = 0;
+    EventManager.instance.on(GameEvent.ITEM_ADDED_TO_BASKET, (...a: any[]) => addedEvents.push(a), TestTarget);
+    EventManager.instance.on(GameEvent.BASKET_FULL, () => basketFullCount++, TestTarget);
+
+    const first = model.handleSceneItemClick({ instanceId: '9-0#0' });
+    assert.deepEqual(first, { target: 'basket', slotIndex: 0 });
+    assert.deepEqual(model.basketItems, [{ instanceId: '9-0#0', type: '9', assetId: '9-1' }]);
+    assert.equal(model.remainingSceneItems, 3);
+    assert.equal(addedEvents.length, 1);
+    assert.equal(addedEvents[0][0], 0);
+    assert.equal(basketFullCount, 0);
+
+    const second = model.handleSceneItemClick({ instanceId: '9-1#1' });
+    assert.deepEqual(second, { target: 'basket', slotIndex: 1 });
+    assert.equal(model.basketItems.length, 2);
+    assert.equal(addedEvents.length, 2);
+    assert.equal(addedEvents[1][0], 1);
+    assert.equal(basketFullCount, 1);
+
+    // 放满后继续不匹配点击：blocked，物品回到棋盘且剩余数量恢复
+    const snapshotBoard = model.boardItems.length;
+    const blocked = model.handleSceneItemClick({ instanceId: '9-2#2' });
+    assert.deepEqual(blocked, { target: 'blocked', slotIndex: -1 });
+    assert.equal(model.basketItems.length, 2);
+    assert.equal(model.boardItems.length, snapshotBoard);
+    assert.equal(model.boardItems[model.boardItems.length - 1].instanceId, '9-2#2');
+    assert.equal(model.remainingSceneItems, 2);
+});
+
+test('handleSceneItemClick 在暂停/已结算/非进行中/不存在物品时返回 invalid 且数据不变', () => {
+    const model = new GameModel();
+    model.initLevel(makeLevel());
+    const snapshot = () =>
+        JSON.stringify({
+            board: model.boardItems,
+            basket: model.basketItems,
+            orders: model.activeOrders,
+            remaining: model.remainingSceneItems,
+        });
+    const before = snapshot();
+
+    assert.deepEqual(model.handleSceneItemClick({ instanceId: 'not-exist' }), { target: 'invalid', slotIndex: -1 });
+    assert.equal(snapshot(), before);
+
+    model.isPaused = true;
+    assert.deepEqual(model.handleSceneItemClick({ instanceId: '101-1#0' }), { target: 'invalid', slotIndex: -1 });
+    assert.equal(snapshot(), before);
+    model.isPaused = false;
+
+    model.isSettled = true;
+    assert.deepEqual(model.handleSceneItemClick({ instanceId: '101-1#0' }), { target: 'invalid', slotIndex: -1 });
+    assert.equal(snapshot(), before);
+    model.isSettled = false;
+
+    model.status = 'win';
+    assert.deepEqual(model.handleSceneItemClick({ instanceId: '101-1#0' }), { target: 'invalid', slotIndex: -1 });
+    assert.equal(snapshot(), before);
+
+    const idle = new GameModel();
+    assert.deepEqual(idle.handleSceneItemClick({ instanceId: '101-1#0' }), { target: 'invalid', slotIndex: -1 });
+});
+
+test('handleSceneItemClick 在暂存篮容量为 0 时返回 blocked 并把物品放回棋盘', () => {
+    const model = new GameModel();
+    model.initLevel(makeLevel({ orders: [{ type: '1', count: 1 }] }));
+    model.unlockedBasketSlots = 0;
+    const beforeRemaining = model.remainingSceneItems;
+    const beforeCount = model.boardItems.length;
+
+    const result = model.handleSceneItemClick({ instanceId: '103-1#3' });
+    assert.deepEqual(result, { target: 'blocked', slotIndex: -1 });
+    assert.equal(model.basketItems.length, 0);
+    assert.equal(model.boardItems.length, beforeCount);
+    assert.equal(model.remainingSceneItems, beforeRemaining);
+    assert.equal(model.boardItems[model.boardItems.length - 1].instanceId, '103-1#3');
+});
+
+// ===================== flushBasketForOrder =====================
+
+test('flushBasketForOrder：扣匹配物品、返回 matched，不足不加完；凑满则 completed 并 emit ORDER_COMPLETED', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '2', count: 1 },
+                { type: '3', count: 1 },
+                { type: '1', count: 3 },
+            ],
+            content: [
+                ...makeContent('1', 3),
+                { instanceId: 'o#9', type: '9', assetId: '9-1', x: 0, y: 0 },
+            ],
+        })
+    );
+    // 初始激活 2(槽0)、3(槽1)，类型 1 未激活 → 点击进篮子
+    model.handleSceneItemClick({ instanceId: '1-0#0' });
+    model.handleSceneItemClick({ instanceId: '1-1#1' });
+    model.handleSceneItemClick({ instanceId: '1-2#2' });
+    assert.equal(model.basketItems.length, 3);
+
+    // 槽 0 填入类型 1 / 目标 3
+    model.nextOrderIndex = 2;
+    const newOrder = model.fillOrderSlot(0);
+    assert.ok(newOrder);
+    assert.equal(newOrder!.type, '1');
+
+    let completedCount = 0;
+    EventManager.instance.on(GameEvent.ORDER_COMPLETED, () => completedCount++, TestTarget);
+
+    const matched = model.flushBasketForOrder(0);
+    assert.equal(matched.length, 3);
+    assert.equal(model.basketItems.length, 0);
+    assert.equal(newOrder!.collectedCount, 3);
+    assert.equal(newOrder!.completed, true);
+    assert.equal(completedCount, 1);
+
+    // 已完成槽返回空
+    assert.deepEqual(model.flushBasketForOrder(0), []);
+    assert.deepEqual(model.flushBasketForOrder(2), []);
+});
+
+test('flushBasketForOrder：篮子不足时只吸取已有物品且不完成、不派发 ORDER_COMPLETED', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '2', count: 1 },
+                { type: '3', count: 1 },
+                { type: '1', count: 3 },
+            ],
+            content: makeContent('1', 2),
+        })
+    );
+    model.handleSceneItemClick({ instanceId: '1-0#0' });
+    model.handleSceneItemClick({ instanceId: '1-1#1' });
+    model.nextOrderIndex = 2;
+    const newOrder = model.fillOrderSlot(0)!;
+    let completedCount = 0;
+    EventManager.instance.on(GameEvent.ORDER_COMPLETED, () => completedCount++, TestTarget);
+
+    const matched = model.flushBasketForOrder(0);
+    assert.equal(matched.length, 2);
+    assert.equal(newOrder.collectedCount, 2);
+    assert.equal(newOrder.completed, false);
+    assert.equal(model.basketItems.length, 0);
+    assert.equal(completedCount, 0);
+});
+
+// ===================== 解锁、磁铁 =====================
+
+test('unlockOrderSlot：解锁第 3 槽并填充下一条订单同时自动抵扣篮子；达到上限返回 false', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '2', count: 1 },
+                { type: '3', count: 1 },
+                { type: '1', count: 2 },
+                { type: '4', count: 1 },
+            ],
+            content: makeContent('1', 3),
+        })
+    );
+    model.handleSceneItemClick({ instanceId: '1-0#0' });
+    model.handleSceneItemClick({ instanceId: '1-1#1' });
+    let completedCount = 0;
+    EventManager.instance.on(GameEvent.ORDER_COMPLETED, () => completedCount++, TestTarget);
+
+    assert.equal(model.unlockOrderSlot(), true);
+    assert.equal(model.unlockedOrderSlots, 3);
+    assert.equal(model.activeOrders[2]?.type, '1');
+    assert.equal(model.activeOrders[2]?.collectedCount, 2);
+    assert.equal(model.activeOrders[2]?.completed, true);
+    assert.equal(model.basketItems.length, 0);
+    assert.equal(completedCount, 1);
+
+    assert.equal(model.unlockOrderSlot(), false);
+    assert.equal(model.unlockedOrderSlots, 3);
+});
+
+test('unlockBasketSlot：从 5 解锁到 7，达到上限返回 false', () => {
+    const model = new GameModel();
+    model.initLevel(makeLevel());
+    assert.equal(model.unlockedBasketSlots, 5);
+    assert.equal(model.unlockBasketSlot(), true);
+    assert.equal(model.unlockedBasketSlots, 6);
+    assert.equal(model.unlockBasketSlot(), true);
+    assert.equal(model.unlockedBasketSlots, 7);
+    assert.equal(model.unlockBasketSlot(), false);
+    assert.equal(model.unlockedBasketSlots, 7);
+});
+
+test('fillOrderFull：先消耗篮子同类型物品，再计算需要从场景移除的数量并完成订单', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '2', count: 1 },
+                { type: '3', count: 1 },
+                { type: '1', count: 3 },
+            ],
+            content: makeContent('1', 4),
+        })
+    );
+    // 类型 1 未激活，先放入 4 件到篮子
+    for (let i = 0; i < 4; i++) {
+        model.handleSceneItemClick({ instanceId: `1-${i}#${i}` });
+    }
+    model.unlockedBasketSlots = 7;
+    assert.equal(model.basketItems.length, 4);
+
+    // 直接把第 3 条订单放入槽 2（不经过 unlock 自动 flush）
+    model.nextOrderIndex = 2;
+    model.fillOrderSlot(2);
+    let completedCount = 0;
+    EventManager.instance.on(GameEvent.ORDER_COMPLETED, () => completedCount++, TestTarget);
+
+    const remainingBefore = model.remainingSceneItems;
+    const res = model.fillOrderFull(2);
+    assert.deepEqual(res, { type: '1', needFromScene: 0 });
+    assert.equal(model.activeOrders[2]!.collectedCount, 3);
+    assert.equal(model.activeOrders[2]!.completed, true);
+    assert.equal(model.basketItems.length, 1);
+    assert.equal(model.remainingSceneItems, remainingBefore);
+    assert.equal(completedCount, 1);
+
+    assert.equal(model.fillOrderFull(2), null);
+    assert.equal(model.fillOrderFull(5), null);
+});
+
+test('fillOrderFull：篮子不足时 needFromScene 正确并扣减 remainingSceneItems（下限 0）', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '2', count: 1 },
+                { type: '3', count: 1 },
+                { type: '1', count: 3 },
+                { type: '4', count: 2 },
+            ],
+            content: makeContent('1', 1),
+        })
+    );
+    model.handleSceneItemClick({ instanceId: '1-0#0' });
+    model.nextOrderIndex = 2;
+    model.fillOrderSlot(2);
+    const before = model.remainingSceneItems;
+
+    const res = model.fillOrderFull(2);
+    assert.deepEqual(res, { type: '1', needFromScene: 2 });
+    assert.equal(model.activeOrders[2]!.collectedCount, 3);
+    assert.equal(model.activeOrders[2]!.completed, true);
+    assert.equal(model.remainingSceneItems, Math.max(0, before - 2));
+    assert.equal(model.basketItems.length, 0);
+
+    // 已满足 collected === target 但未 completed 时返回 null
+    model.activeOrders[0]!.collectedCount = model.activeOrders[0]!.targetCount;
+    assert.equal(model.fillOrderFull(0), null);
+});
+
+// ===================== 完成判定与结算 =====================
+
+test('isAllOrdersCompleted：订单未发完、激活未完成、全部完成为 null 时分别返回正确结果', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '2', count: 1 },
+                { type: '3', count: 1 },
+                { type: '1', count: 1 },
+            ],
+            content: makeContent('1', 1),
+        })
+    );
+    assert.equal(model.isAllOrdersCompleted(), false);
+
+    model.nextOrderIndex = model.allOrders.length;
+    assert.equal(model.isAllOrdersCompleted(), false);
+    model.activeOrders[0]!.completed = true;
+    model.activeOrders[1]!.completed = true;
+    model.activeOrders[2] = null;
+    assert.equal(model.isAllOrdersCompleted(), true);
+
+    model.activeOrders[2] = { type: '1', targetCount: 1, collectedCount: 0, completed: false };
+    assert.equal(model.isAllOrdersCompleted(), false);
+    model.activeOrders[2].completed = true;
+    assert.equal(model.isAllOrdersCompleted(), true);
+});
+
+test('calculateStars 与 settleWin：按阈值边界返回星级、记账、解锁照片并派发事件；重复调用返回 0', () => {
+    const model = new GameModel();
+    model.initLevel(makeLevel({ levelId: 6, levelName: '相册关' }));
     model.threeStarTime = 90;
     model.twoStarTime = 150;
 
-    model.elapsedSeconds = 0;
-    assert.equal(model.calculateStars(), 3);
     model.elapsedSeconds = 90;
     assert.equal(model.calculateStars(), 3);
     model.elapsedSeconds = 90.01;
@@ -687,174 +580,188 @@ test('calculateStars：等于阈值时分别为 3 星 / 2 星，超过二星阈�
     assert.equal(model.calculateStars(), 2);
     model.elapsedSeconds = 150.01;
     assert.equal(model.calculateStars(), 1);
+
+    const originalPhotos = ConfigLoader.albumPhotos;
+    ConfigLoader.albumPhotos = [
+        {
+            level: 6,
+            photoId: 'photo-test-6',
+            theme: 1,
+            themeName: '测试主题',
+            slot: 1,
+            image: 'texture/album/img_photo_1',
+        },
+    ];
+    const winEvents: any[] = [];
+    let progressEvents = 0;
+    const photoEvents: string[] = [];
+    const onWin = (...args: any[]) => winEvents.push(args);
+    const onProgress = () => {
+        progressEvents++;
+    };
+    const onPhoto = (id: string) => photoEvents.push(id);
+    EventManager.instance.on(GameEvent.LEVEL_WIN, onWin, TestTarget);
+    EventManager.instance.on(GameEvent.LEVEL_PROGRESS_CHANGED, onProgress, TestTarget);
+    EventManager.instance.on(GameEvent.ALBUM_PHOTO_UNLOCKED, onPhoto, TestTarget);
+    try {
+        model.elapsedSeconds = 90;
+        const stars = model.settleWin();
+        assert.equal(stars, 3);
+        assert.equal(model.isSettled, true);
+        assert.equal(model.status, 'win');
+        assert.equal(UserData.instance.data.currentLevel, 7);
+        assert.equal(UserData.instance.data.maxUnlockedLevel, 7);
+        assert.equal(UserData.instance.data.levelStars[6], 3);
+        assert.equal(UserData.instance.data.levelBestTimes[6], 90);
+        assert.ok(UserData.instance.data.unlockedPhotos.includes('photo-test-6'));
+        assert.deepEqual(winEvents, [[6, 3, 90]]);
+        assert.equal(progressEvents, 1);
+        assert.deepEqual(photoEvents, ['photo-test-6']);
+
+        assert.equal(model.settleWin(), 0);
+        assert.equal(winEvents.length, 1);
+        assert.equal(progressEvents, 1);
+        assert.equal(photoEvents.length, 1);
+    } finally {
+        ConfigLoader.albumPhotos = originalPhotos;
+        EventManager.instance.off(GameEvent.LEVEL_WIN, onWin, TestTarget);
+        EventManager.instance.off(GameEvent.LEVEL_PROGRESS_CHANGED, onProgress, TestTarget);
+        EventManager.instance.off(GameEvent.ALBUM_PHOTO_UNLOCKED, onPhoto, TestTarget);
+    }
 });
 
-test('clickItem 在暂停或已结算时返回无效结果且不改变数据', () => {
+test('settleFail：置 isSettled/status=fail 并派发 LEVEL_FAIL，重复调用不重复发', () => {
     const model = new GameModel();
-    model.initLevel(makeClosureConfig());
-    model.isPaused = true;
-    const paused = model.clickItem('1-1#0');
-    assert.equal(paused.item, null);
-    assert.equal(model.boardItems.length, 3);
-    assert.equal(model.status, 'playing');
+    model.initLevel(makeLevel());
+    const reasons: string[] = [];
+    EventManager.instance.on(GameEvent.LEVEL_FAIL, (reason: string) => reasons.push(reason), TestTarget);
 
-    model.isPaused = false;
-    model.isSettled = true;
-    const settled = model.clickItem('1-1#0');
-    assert.equal(settled.item, null);
-    assert.equal(settled.status, 'playing');
-    assert.equal(model.boardItems.length, 3);
+    model.settleFail('basket_full');
+    assert.equal(model.isSettled, true);
+    assert.equal(model.status, 'fail');
+    assert.deepEqual(reasons, ['basket_full']);
+
+    model.settleFail('other');
+    assert.deepEqual(reasons, ['basket_full']);
 });
 
-test('通关时 isSettled 为 true；失败时 status=fail 且 isSettled 为 true', () => {
-    const winModel = new GameModel();
-    winModel.initLevel(makeClosureConfig({ orders: [{ type: '1', count: 1 }], content: [{ instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0 }] }));
-    const winResult = winModel.clickItem('1-1#0');
-    assert.equal(winResult.status, 'win');
-    assert.equal(winModel.status, 'win');
-    assert.equal(winModel.isSettled, true);
+// ===================== 复活、清篮、GM =====================
 
-    const failModel = new GameModel();
-    failModel.initLevel(makeClosureConfig());
-    failModel.clickItem('3-1#2');
-    const failResult = failModel.clickItem('2-1#1');
-    assert.equal(failResult.status, 'fail');
-    assert.equal(failModel.status, 'fail');
-    assert.equal(failModel.isSettled, true);
-});
-
-test('revive：仅失败状态生效，清除暂存篮、追加退回场景物品并恢复进行中', () => {
+test('revive：非 fail 返回空；fail 后清空篮子退回棋盘、恢复 playing 并派发事件', () => {
     const model = new GameModel();
     model.initLevel(
-        makeClosureConfig({
-            basketCapacity: 1,
-            orders: [
-                { type: '1', count: 1 },
-                { type: '2', count: 1 },
-            ],
+        makeLevel({
+            orders: [{ type: '1', count: 1 }],
             content: [
-                { instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0 },
-                { instanceId: '3-1#1', type: '3', assetId: '3-1', x: 10, y: 20 },
-                { instanceId: '2-1#2', type: '2', assetId: '2-1', x: 30, y: 40 },
+                { instanceId: '9-1#0', type: '9', assetId: '9-1', x: 0, y: 0 },
+                { instanceId: '1-1#1', type: '1', assetId: '1-1', x: 0, y: 0 },
             ],
         })
     );
-
-    // 非 fail 状态调用返回空数组且不改状态
+    model.unlockedBasketSlots = 1;
     assert.deepEqual(model.revive(), []);
-    assert.equal(model.status, 'playing');
     assert.equal(model.reviveCount, 0);
 
-    assert.equal(model.clickItem('3-1#1').target, 'basket');
-    assert.equal(model.clickItem('2-1#2').status, 'fail');
+    model.handleSceneItemClick({ instanceId: '9-1#0' });
+    model.settleFail('basket_full');
     assert.equal(model.status, 'fail');
-    assert.equal(model.isSettled, true);
-    assert.deepEqual(
-        model.boardItems.map((item) => item.instanceId),
-        ['1-1#0']
-    );
+    const basketCleared: number[] = [];
+    const reviveEvents: any[] = [];
+    EventManager.instance.on(GameEvent.BASKET_CLEARED, () => basketCleared.push(1), TestTarget);
+    EventManager.instance.on(GameEvent.LEVEL_REVIVE, (...a: any[]) => reviveEvents.push(a), TestTarget);
 
     const returned = model.revive();
-    assert.deepEqual(returned, [{ instanceId: '3-1#1', type: '3', assetId: '3-1' }]);
+    assert.deepEqual(returned, [{ instanceId: '9-1#0', type: '9', assetId: '9-1' }]);
     assert.equal(model.status, 'playing');
     assert.equal(model.isSettled, false);
     assert.equal(model.reviveCount, 1);
     assert.deepEqual(model.basketItems, []);
-    assert.deepEqual(
-        model.boardItems.map((item) => item.instanceId),
-        ['1-1#0', '3-1#1']
-    );
+    assert.equal(model.remainingSceneItems, 2);
+    assert.equal(model.boardItems[model.boardItems.length - 1].instanceId, '9-1#0');
+    assert.equal(basketCleared.length, 1);
+    assert.equal(reviveEvents.length, 1);
+    assert.deepEqual(reviveEvents[0][0], returned);
 
-    // 退回物品回到棋盘后可再次点击进入暂存篮
-    const again = model.clickItem('3-1#1');
-    assert.equal(again.target, 'basket');
-    assert.equal(again.status, 'playing');
-    assert.deepEqual(model.basketItems, [{ instanceId: '3-1#1', type: '3', assetId: '3-1' }]);
+    // 退回物品可再次点击进入暂存篮
+    const again = model.handleSceneItemClick({ instanceId: '9-1#0' });
+    assert.deepEqual(again, { target: 'basket', slotIndex: 0 });
 });
 
-test('clearBasketToBoard：进行中清空暂存篮并退回棋盘，空槽恢复且状态不变；非进行中返回空', () => {
+test('clearBasketToBoard：playing 时退回全部物品并派发 BASKET_CLEARED（不触发 LEVEL_REVIVE）；fail/settled 返回空', () => {
     const model = new GameModel();
-    model.initLevel(makeClosureConfig({ basketCapacity: 2 }));
-
-    assert.deepEqual(model.clearBasketToBoard(), []);
-    assert.equal(model.getEmptyBasketSlotCount(), 2);
-
-    model.clickItem('3-1#2');
-    model.clickItem('2-1#1');
-    assert.equal(model.getEmptyBasketSlotCount(), 0);
-    assert.deepEqual(
-        model.basketItems.map((item) => item.instanceId),
-        ['3-1#2', '2-1#1']
+    model.initLevel(
+        makeLevel({
+            orders: [{ type: '1', count: 1 }],
+            content: makeContent('9', 3),
+        })
     );
+    model.handleSceneItemClick({ instanceId: '9-0#0' });
+    model.handleSceneItemClick({ instanceId: '9-1#1' });
+    let cleared = 0;
+    let revived = 0;
+    EventManager.instance.on(GameEvent.BASKET_CLEARED, () => cleared++, TestTarget);
+    EventManager.instance.on(GameEvent.LEVEL_REVIVE, () => revived++, TestTarget);
 
     const returned = model.clearBasketToBoard();
-    assert.deepEqual(
-        returned.map((item) => item.instanceId),
-        ['3-1#2', '2-1#1']
-    );
-    assert.deepEqual(model.basketItems, []);
-    assert.equal(model.getEmptyBasketSlotCount(), 2);
+    assert.equal(returned.length, 2);
+    assert.equal(model.basketItems.length, 0);
+    assert.equal(model.remainingSceneItems, 3);
+    assert.equal(model.boardItems.length, 3);
     assert.equal(model.status, 'playing');
-    assert.equal(model.isSettled, false);
-    assert.deepEqual(
-        model.boardItems.map((item) => item.instanceId),
-        ['1-1#0', '3-1#2', '2-1#1']
-    );
+    assert.equal(cleared, 1);
+    assert.equal(revived, 0);
 
-    model.status = 'win';
+    model.handleSceneItemClick({ instanceId: '9-0#0' });
+    model.settleFail('basket_full');
+    const before = JSON.stringify(model.basketItems);
     assert.deepEqual(model.clearBasketToBoard(), []);
-    model.status = 'fail';
-    assert.deepEqual(model.clearBasketToBoard(), []);
+    assert.equal(JSON.stringify(model.basketItems), before);
 });
 
-// ===================== 第六阶段：GM 直接通关 =====================
-
-test('forceWin：idle / 暂停 / 已结算 / 已胜利时返回 false 且状态不变', () => {
+test('forceWin：满足条件时标记激活订单完成、nextOrderIndex 到末尾、status=win，isSettled 保留给 settleWin', () => {
     const idle = new GameModel();
     assert.equal(idle.forceWin(), false);
     assert.equal(idle.status, 'idle');
-    assert.equal(idle.isSettled, false);
 
     const paused = new GameModel();
-    paused.initLevel(makeClosureConfig());
+    paused.initLevel(makeLevel());
     paused.isPaused = true;
     assert.equal(paused.forceWin(), false);
     assert.equal(paused.status, 'playing');
-    assert.equal(paused.isSettled, false);
-    assert.equal(paused.orderQueue.length, 2);
-    assert.ok(paused.currentOrder);
+    assert.equal(paused.activeOrders[0]!.completed, false);
 
     const settled = new GameModel();
-    settled.initLevel(makeClosureConfig());
+    settled.initLevel(makeLevel());
     settled.isSettled = true;
     assert.equal(settled.forceWin(), false);
     assert.equal(settled.status, 'playing');
-    assert.equal(settled.orderQueue.length, 2);
 
-    const won = new GameModel();
-    won.initLevel(makeClosureConfig({ orders: [{ type: '1', count: 1 }] }));
-    won.clickItem('1-1#0');
-    assert.equal(won.status, 'win');
-    assert.equal(won.forceWin(), false);
-    assert.equal(won.status, 'win');
-});
-
-test('forceWin：playing 时清空订单队列并进入胜利/已结算，棋盘物品不变，再次调用返回 false', () => {
     const model = new GameModel();
-    model.initLevel(makeClosureConfig());
-    const boardSnapshot = model.boardItems.map((item) => item.instanceId);
-
+    model.initLevel(
+        makeLevel({
+            orders: [
+                { type: '1', count: 2 },
+                { type: '2', count: 1 },
+                { type: '3', count: 1 },
+            ],
+        })
+    );
     assert.equal(model.forceWin(), true);
     assert.equal(model.status, 'win');
-    assert.equal(model.isSettled, true);
-    assert.deepEqual(model.orderQueue, []);
-    assert.equal(model.currentOrder, null);
-    assert.deepEqual(
-        model.boardItems.map((item) => item.instanceId),
-        boardSnapshot
-    );
-
+    assert.equal(model.isSettled, false);
+    assert.equal(model.nextOrderIndex, model.allOrders.length);
+    for (const order of model.activeOrders) {
+        if (order) {
+            assert.equal(order.completed, true);
+            assert.equal(order.collectedCount, order.targetCount);
+        }
+    }
+    assert.equal(model.isAllOrdersCompleted(), true);
     assert.equal(model.forceWin(), false);
-    assert.equal(model.status, 'win');
-    assert.deepEqual(model.orderQueue, []);
+
+    // 配合 settleWin 可正常拿到星级并记账
+    const stars = model.settleWin();
+    assert.equal(stars, 3);
+    assert.equal(model.isSettled, true);
+    assert.equal(UserData.instance.data.levelStars[1], 3);
 });

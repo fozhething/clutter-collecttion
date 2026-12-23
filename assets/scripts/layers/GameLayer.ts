@@ -1,59 +1,63 @@
-import { _decorator, Button, Color, Graphics, Label, Layers, Node, UITransform } from 'cc';
+import { _decorator, Button, instantiate, Label, Node, Sprite, UIOpacity, Vec3 } from 'cc';
+import { AssetsManager } from '../core/AssetsManager';
 import { AudioManager } from '../core/AudioManager';
 import { ConfigLoader, LevelConfig } from '../core/ConfigLoader';
 import { EventManager, GameEvent } from '../core/EventManager';
 import { UserData } from '../core/UserData';
-import { AnalyticsMock } from '../platform/AnalyticsMock';
-import { ClickResult, GameModel } from '../game/GameModel';
 import { BoardView } from '../game/BoardView';
+import { BasketSlotItem, GameModel } from '../game/GameModel';
+import { Part1Item } from '../game/Part1Item';
+import { Part2Item } from '../game/Part2Item';
+import { Part3Item } from '../game/Part3Item';
+import { ProjectileUtil } from '../game/ProjectileUtil';
+import { AnalyticsMock } from '../platform/AnalyticsMock';
+import { PlatformManager } from '../platform/PlatformManager';
 import { BaseComp } from '../ui/BaseComp';
 import { UIID } from '../ui/GameUIConfig';
 import { LayerManager } from '../ui/LayerManager';
 
 const { ccclass } = _decorator;
 
-const DESIGN_WIDTH = 720;
-const DESIGN_HEIGHT = 1560;
-
-/** StatusLabel 颜色语义：普通提示 / 错误 / 成功 */
-type StatusTone = 'normal' | 'error' | 'success';
-
 /**
- * 关卡入口与界面层：
- * enterLevel → ConfigLoader.loadLevel → GameModel.initLevel → 刷新标题/订单/篮子 → BoardView.buildBoard。
- * 配置数据由 ConfigLoader 读取后传给 GameModel；本局可变状态只由 GameModel 持有。
+ * 核心玩法主界面（1:1 绑定 assets_bundle/prefab/layer/GameLayer.prefab）
+ * 仅协调流程与演出；规则在 GameModel，节点操作在 BoardView/Part1Item/Part2Item。
  */
 @ccclass('GameLayer')
 export class GameLayer extends BaseComp {
     public static current: GameLayer | null = null;
 
     private readonly _model = new GameModel();
+    private _levelTitleLabel: Label | null = null;
+    private _orderSlots: Part1Item[] = [];
+    private _basketSlots: Part2Item[] = [];
     private _boardView: BoardView | null = null;
-    private _titleLabel: Label | null = null;
-    private _timeLabel: Label | null = null;
-    private _orderLabel: Label | null = null;
-    private _basketTitleLabel: Label | null = null;
-    private _statusLabel: Label | null = null;
-    private _basketRoot: Node | null = null;
-    private _enterToken = 0;
-    private _currentConfig: LevelConfig | null = null;
+    private _flyLayer: Node | null = null;
+    private _uiOpacity: UIOpacity | null = null;
+    private _levelToPlay = 1;
     private _fillBasketTipShown = false;
-    private _lastDisplayedSecond = -1;
+    private _uiBound = false;
+    private _enterToken = 0;
 
-    protected onLoad(): void {
-        this._buildStaticUI();
-    }
+    public override async onAdded(params?: { level?: number }): Promise<void> {
+        const uiOpacity = this.node.getComponent(UIOpacity) || this.node.addComponent(UIOpacity);
+        this._uiOpacity = uiOpacity;
+        uiOpacity.opacity = 0;
 
-    public async onAdded(params?: { level?: number }): Promise<void> {
+        this._levelToPlay = params?.level ?? UserData.instance.data.currentLevel ?? 1;
+        this._fillBasketTipShown = false;
         GameLayer.current = this;
-        EventManager.instance.on(GameEvent.LEVEL_RESTART, this._onRestartRequested, this);
-        const levelId = params?.level ?? 1;
-        try {
-            await this.enterLevel(levelId);
-        } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            this._setStatus(`初始化失败：${message}`, 'error');
-            console.error(`[GameLayer] ${message}`);
+        this.registerEvents();
+        this.bindUINodes();
+        this._flyLayer?.removeAllChildren();
+        await this.setupSlots();
+        if (!this.isValid) return;
+
+        this._boardView?.setOnItemClickListener((item) => this.onSceneItemClicked(item));
+
+        await this.enterLevel(this._levelToPlay);
+        if (!this.isValid) return;
+        if (this._model.levelConfig) {
+            uiOpacity.opacity = 255;
         }
     }
 
@@ -61,20 +65,18 @@ export class GameLayer extends BaseComp {
         if (GameLayer.current === this) {
             GameLayer.current = null;
         }
+        this.unregisterEvents();
         super.onRemoved();
-        // 页面关闭后使所有未完成的 enterLevel 请求过期，避免旧结果写回
         this._enterToken++;
-        EventManager.instance.off(GameEvent.LEVEL_RESTART, this._onRestartRequested, this);
     }
 
     protected override onDestroy(): void {
-        EventManager.instance.off(GameEvent.LEVEL_RESTART, this._onRestartRequested, this);
+        this.unregisterEvents();
         super.onDestroy();
     }
 
     protected update(dt: number): void {
         this._model.tick(dt);
-        this._refreshTimeLabel();
     }
 
     public setPaused(paused: boolean): void {
@@ -93,20 +95,16 @@ export class GameLayer extends BaseComp {
     }
 
     public reviveFromFail(): boolean {
+        if (this._model.status !== 'fail') return false;
         const returned = this._model.revive();
-        if (returned.length === 0 && this._model.status !== 'playing') return false;
-        void this._boardView?.restoreItems(returned);
-        this._refreshLevelUI();
-        this._setStatus('已复活，暂存篮物品已退回场景', 'normal');
-        return true;
+        return returned.length > 0 || (this._model.status as string) === 'playing';
     }
 
     public clearBasketToBoard(): boolean {
+        if (this._model.status !== 'playing' || this._model.isSettled) return false;
         const returned = this._model.clearBasketToBoard();
         if (returned.length === 0) return false;
-        void this._boardView?.restoreItems(returned);
-        this._refreshLevelUI();
-        this._setStatus('暂存篮已清空，物品已退回场景', 'normal');
+        void this._restoreReturnedItems(returned);
         return true;
     }
 
@@ -114,17 +112,34 @@ export class GameLayer extends BaseComp {
         return this.enterLevel(this._model.levelId);
     }
 
-    private _onRestartRequested(): void {
-        void this.enterLevel(this._model.levelId);
+    /** GM 直接通关：失败时返回 false；成功后结算并打开 WinPopup */
+    public debugInstantWin(): boolean {
+        if (!this._model.forceWin()) return false;
+        const stars = this._model.settleWin();
+        if (stars <= 0) return false;
+        void AudioManager.instance.playEffect('sound/congratulations');
+        AnalyticsMock.trackFinishLevel(
+            this._model.levelId,
+            true,
+            stars,
+            Math.floor(this._model.elapsedSeconds)
+        );
+        void LayerManager.instance.open(UIID.WinPopup, {
+            level: this._model.levelId,
+            stars,
+            elapsed: Math.floor(this._model.elapsedSeconds),
+            bg: this._model.levelConfig?.bg,
+        });
+        return true;
     }
 
     /**
-     * 切换 / 重新进入指定关卡。
-     * 加载期间记录最新请求序号，只有最新一次请求才允许刷新界面，避免旧数据覆盖新画面。
+     * 进入/切换关卡：加载配置 → 初始化模型 → 并行构建棋盘/订单槽/暂存篮 → 埋点与一次性引导提示。
+     * 使用请求序号丢弃过期结果。
      */
     public async enterLevel(levelId: number): Promise<void> {
         const token = ++this._enterToken;
-        this._setStatus(`正在进入第 ${levelId} 关…`, 'normal');
+        this._fillBasketTipShown = false;
 
         let config: LevelConfig;
         try {
@@ -132,36 +147,27 @@ export class GameLayer extends BaseComp {
         } catch (err) {
             if (token !== this._enterToken) return;
             const message = err instanceof Error ? err.message : String(err);
-            this._setStatus(`关卡加载失败（levelId=${levelId}）：${message}`, 'error');
             console.error(`[GameLayer] ${message}`);
+            void LayerManager.instance.toast(`第 ${levelId} 关加载失败`);
             return;
         }
-
-        // 已有更新的切关请求，丢弃这次过期结果
         if (token !== this._enterToken) return;
 
-        this._currentConfig = config;
         this._model.initLevel(config);
-        this._fillBasketTipShown = false;
-        this._refreshTimeLabel(true);
-        this._refreshLevelUI();
-        if (this._boardView) {
-            try {
-                await this._boardView.buildBoard(config);
-            } catch (err) {
-                if (token !== this._enterToken) return;
-                const message = err instanceof Error ? err.message : String(err);
-                this._setStatus(`关卡加载失败（levelId=${levelId}）：${message}`, 'error');
-                console.error(`[GameLayer] ${message}`);
-                return;
-            }
+        if (this._levelTitleLabel) {
+            this._levelTitleLabel.string = `第${config.levelId}关 ${config.levelName}`;
         }
-        // 等待资源加载期间可能已发起更新的切关请求或组件被销毁，过期结果直接丢弃
+
+        await Promise.all([
+            this._boardView ? this._boardView.buildBoard(config) : Promise.resolve(),
+            this.refreshAllOrders(),
+            this.refreshBasket(),
+        ]);
         if (token !== this._enterToken || !this.isValid) return;
-        this._setStatus('', 'normal');
-        console.log(
-            `[GameLayer] 已进入第 ${config.levelId} 关「${config.levelName}」，订单 ${config.orders.length} 条，物品 ${config.content.length} 个`
-        );
+
+        if (this._uiOpacity) {
+            this._uiOpacity.opacity = 255;
+        }
 
         AnalyticsMock.trackStartLevel(config.levelId);
 
@@ -174,328 +180,313 @@ export class GameLayer extends BaseComp {
         }
     }
 
-    private _buildStaticUI(): void {
-        const root = this.node;
-
-        const bg = new Node('Background');
-        bg.layer = Layers.Enum.UI_2D;
-        const bgTransform = bg.addComponent(UITransform);
-        bgTransform.setContentSize(DESIGN_WIDTH, DESIGN_HEIGHT);
-        const bgGraphics = bg.addComponent(Graphics);
-        bgGraphics.fillColor = new Color(248, 243, 234, 255);
-        bgGraphics.rect(-DESIGN_WIDTH / 2, -DESIGN_HEIGHT / 2, DESIGN_WIDTH, DESIGN_HEIGHT);
-        bgGraphics.fill();
-        root.addChild(bg);
-
-        this._titleLabel = this._createLabel(root, 'TitleLabel', '', 46, new Color(72, 52, 36, 255), 0, 660, 660, 70);
-        this._timeLabel = this._createLabel(root, 'TimeLabel', '00:00', 28, new Color(72, 52, 36, 255), 270, 660, 140, 50);
-        this._orderLabel = this._createLabel(root, 'OrderLabel', '', 32, new Color(96, 72, 50, 255), 0, 570, 680, 60);
-
-        this._createButton(
-            root,
-            '返回首页',
-            -280,
-            470,
-            () => {
-                void AudioManager.instance.playEffect('sound/clickButton');
-                this.closeSelf();
-                void LayerManager.instance.open(UIID.HomeLayer);
-            },
-            180,
-            64
-        );
-
-        this._createButton(
-            root,
-            '设置',
-            280,
-            470,
-            () => {
-                void AudioManager.instance.playEffect('sound/clickButton');
-                this._model.isPaused = true;
-                void LayerManager.instance.open(UIID.SetPopup, { inGame: true });
-            },
-            160,
-            64
-        );
-
-        const boardNode = new Node('Board');
-        boardNode.layer = Layers.Enum.UI_2D;
-        boardNode.setPosition(0, 0, 0);
-        const boardTransform = boardNode.addComponent(UITransform);
-        boardTransform.setContentSize(DESIGN_WIDTH, DESIGN_HEIGHT);
-        root.addChild(boardNode);
-        this._boardView = boardNode.addComponent(BoardView);
-        this._boardView.onItemClick = (instanceId) => this._handleItemClick(instanceId);
-
-        this._basketTitleLabel = this._createLabel(root, 'BasketTitleLabel', '暂存篮：0/0', 30, new Color(96, 72, 50, 255), 0, -540, 500, 50);
-
-        const basketRoot = new Node('BasketRoot');
-        basketRoot.layer = Layers.Enum.UI_2D;
-        basketRoot.setPosition(0, -640, 0);
-        const basketTransform = basketRoot.addComponent(UITransform);
-        basketTransform.setContentSize(680, 100);
-        root.addChild(basketRoot);
-        this._basketRoot = basketRoot;
-
-        this._statusLabel = this._createLabel(root, 'StatusLabel', '', 24, new Color(120, 110, 100, 255), 0, -730, 680, 40);
-    }
-
-    private _refreshTimeLabel(force = false): void {
-        if (!this._timeLabel) return;
-        const seconds = Math.floor(this._model.elapsedSeconds);
-        if (!force && seconds === this._lastDisplayedSecond) return;
-        this._lastDisplayedSecond = seconds;
-        const m = String(Math.floor(seconds / 60)).padStart(2, '0');
-        const s = String(seconds % 60).padStart(2, '0');
-        this._timeLabel.string = `${m}:${s}`;
-    }
-
-    private _refreshLevelUI(): void {
-        const model = this._model;
-        if (this._titleLabel) {
-            this._titleLabel.string = `第 ${model.levelId} 关：${model.levelName}`;
+    private bindUINodes(): void {
+        for (const hideName of ['ndGuide1', 'ndGuide2', 'ndHint2', 'ndHint3', 'ndNoAdHint', 'ndDifficulty', 'ndTitleImg']) {
+            const n = this.node.getChildByName(hideName);
+            if (n) n.active = false;
+        }
+        for (const path of ['ndAdapterUI/ndPlayHint1', 'ndAdapterUI/ndPlayHint2', 'ndAdapterUI/btnFeedback']) {
+            const n = this.node.getChildByPath(path);
+            if (n) n.active = false;
         }
 
-        const activeOrders = model.getActiveOrders();
-        if (this._orderLabel) {
-            this._orderLabel.string =
-                activeOrders.length > 0
-                    ? `当前订单：${activeOrders
-                          .map((order) => `${ConfigLoader.getItemTypeName(order.type)} ${order.collectedCount}/${order.targetCount}`)
-                          .join('  |  ')}`
-                    : '当前订单：无';
+        const ndPart3 = this.node.getChildByName('ndPart3');
+        if (ndPart3) {
+            const imgBg = ndPart3.getChildByName('imgBg');
+            this._boardView = ndPart3.getComponent(BoardView) || ndPart3.addComponent(BoardView);
+            this._boardView.contentRoot = imgBg || ndPart3;
+            this._boardView.bgSprite = imgBg?.getComponent(Sprite) || null;
+            const host = imgBg || ndPart3;
+            let itemsNode = host.getChildByName('items');
+            if (!itemsNode) {
+                itemsNode = new Node('items');
+                host.addChild(itemsNode);
+            }
+            this._boardView.itemsContainer = itemsNode;
         }
 
-        this._refreshBasket();
-    }
+        this._flyLayer = this.node.getChildByName('ndActionTop') || this.node.getChildByName('ndAction') || this.node;
+        this._levelTitleLabel = this.node.getChildByPath('ndAdapterUI/levelName')?.getComponent(Label) || null;
 
-    private _refreshBasket(): void {
-        const model = this._model;
-        const basketRoot = this._basketRoot;
-        if (!basketRoot) return;
-
-        if (this._basketTitleLabel) {
-            this._basketTitleLabel.string = `暂存篮：${model.basketItems.length}/${model.basketCapacity}`;
-        }
-
-        const oldChildren = [...basketRoot.children];
-        basketRoot.removeAllChildren();
-        for (const child of oldChildren) {
-            child.destroy();
-        }
-
-        const slotHeight = 80;
-        const gap = 12;
-        const availableWidth = 680;
-        const capacity = Math.max(0, model.basketCapacity);
-        if (capacity === 0) return;
-
-        const slotWidth = Math.min(160, Math.floor((availableWidth - (capacity - 1) * gap) / capacity));
-        const totalWidth = capacity * slotWidth + (capacity - 1) * gap;
-        const startX = -totalWidth / 2 + slotWidth / 2;
-
-        for (let i = 0; i < capacity; i++) {
-            const slot = new Node(`BasketSlot_${i}`);
-            slot.layer = Layers.Enum.UI_2D;
-            slot.setPosition(startX + i * (slotWidth + gap), 0, 0);
-            const slotTransform = slot.addComponent(UITransform);
-            slotTransform.setContentSize(slotWidth, slotHeight);
-
-            const graphics = slot.addComponent(Graphics);
-            graphics.fillColor = new Color(255, 252, 245, 255);
-            graphics.roundRect(-slotWidth / 2, -slotHeight / 2, slotWidth, slotHeight, 16);
-            graphics.fill();
-            graphics.strokeColor = new Color(190, 170, 140, 255);
-            graphics.lineWidth = 3;
-            graphics.roundRect(-slotWidth / 2, -slotHeight / 2, slotWidth, slotHeight, 16);
-            graphics.stroke();
-
-            basketRoot.addChild(slot);
-
-            const item = model.basketItems[i];
-            const text = item ? ConfigLoader.getItemTypeName(item.type) : '空';
-            const color = item ? new Color(72, 52, 36, 255) : new Color(160, 155, 145, 255);
-            this._createLabel(slot, 'SlotLabel', text, 28, color, 0, 0, slotWidth - 16, slotHeight - 10);
+        if (!this._uiBound) {
+            this._uiBound = true;
+            this.bindClick('ndAdapterUI/btnSet', this.onClickPause);
         }
     }
 
-    private _createLabel(
-        parent: Node,
-        name: string,
-        text: string,
-        fontSize: number,
-        color: Color,
-        x: number,
-        y: number,
-        width: number,
-        height: number
-    ): Label {
-        const node = new Node(name);
-        node.layer = Layers.Enum.UI_2D;
-        node.setPosition(x, y, 0);
-        const transform = node.addComponent(UITransform);
-        transform.setContentSize(width, height);
-        const label = node.addComponent(Label);
-        label.string = text;
-        label.fontSize = fontSize;
-        label.lineHeight = fontSize + 8;
-        label.color = color;
-        label.horizontalAlign = Label.HorizontalAlign.CENTER;
-        label.verticalAlign = Label.VerticalAlign.CENTER;
-        parent.addChild(node);
-        return label;
+    private bindClick(path: string, handler: () => void): void {
+        const n = this.node.getChildByPath(path);
+        if (!n) return;
+        const btn = n.getComponent(Button);
+        if (btn) n.on(Button.EventType.CLICK, handler, this);
+        else n.on(Node.EventType.TOUCH_END, handler, this);
     }
 
-    private _createButton(
-        parent: Node,
-        text: string,
-        x: number,
-        y: number,
-        onClick: () => void,
-        width = 160,
-        height = 64
-    ): Node {
-        const node = new Node(`Button_${text}`);
-        node.layer = Layers.Enum.UI_2D;
-        node.setPosition(x, y, 0);
-        const transform = node.addComponent(UITransform);
-        transform.setContentSize(width, height);
+    private async setupSlots(): Promise<void> {
+        const ndPart1 = this.node.getChildByPath('ndAdapterUI/ndPart1');
+        if (ndPart1 && this._orderSlots.length === 0) {
+            const prefab1 = await AssetsManager.instance.loadPrefab('assets_bundle', 'prefab/item/Part1Item');
+            ndPart1.removeAllChildren();
+            const xs = [-210, 0, 210];
+            for (let i = 0; i < 3; i++) {
+                const slotNode = instantiate(prefab1);
+                slotNode.setPosition(xs[i], 0, 0);
+                ndPart1.addChild(slotNode);
+                const comp = slotNode.getComponent(Part1Item) || slotNode.addComponent(Part1Item);
+                const btnFull = slotNode.getChildByPath('ndInfo/btnFull');
+                if (btnFull) {
+                    btnFull.on(Node.EventType.TOUCH_END, () => this.onClickOrderMagnet(i), this);
+                }
+                const ndAd = slotNode.getChildByName('ndAd');
+                if (ndAd) {
+                    ndAd.on(Node.EventType.TOUCH_END, () => this.onClickUnlockOrderSlot(i), this);
+                }
+                this._orderSlots.push(comp);
+            }
+        }
 
-        const graphics = node.addComponent(Graphics);
-        graphics.fillColor = new Color(86, 140, 210, 255);
-        graphics.roundRect(-width / 2, -height / 2, width, height, 16);
-        graphics.fill();
-
-        const button = node.addComponent(Button);
-        button.transition = Button.Transition.SCALE;
-        button.zoomScale = 0.94;
-        button.target = node;
-        node.on(Button.EventType.CLICK, onClick, this);
-
-        this._createLabel(node, 'Label', text, 28, new Color(255, 255, 255, 255), 0, 0, width, height);
-        parent.addChild(node);
-        return node;
+        const ndPart2 = this.node.getChildByPath('ndAdapterUI/ndPart2');
+        if (ndPart2 && this._basketSlots.length === 0) {
+            const prefab2 = await AssetsManager.instance.loadPrefab('assets_bundle', 'prefab/item/Part2Item');
+            const bg = ndPart2.getChildByName('BG');
+            for (const ch of [...ndPart2.children]) {
+                if (ch !== bg) ch.destroy();
+            }
+            for (let i = 0; i < 7; i++) {
+                const slotNode = instantiate(prefab2);
+                slotNode.setPosition(-270 + i * 90, 0, 0);
+                ndPart2.addChild(slotNode);
+                const comp = slotNode.getComponent(Part2Item) || slotNode.addComponent(Part2Item);
+                const ndAd = slotNode.getChildByName('ndAd');
+                if (ndAd) {
+                    ndAd.on(Node.EventType.TOUCH_END, () => this.onClickUnlockBasketSlot(), this);
+                }
+                this._basketSlots.push(comp);
+            }
+        }
     }
 
-    /** 物品节点点击入口：转交模型判定，同步移除节点、刷新界面并提示结果 */
-    private _handleItemClick(instanceId: string): void {
-        const result = this._model.clickItem(instanceId);
-        // 无效点击（状态不允许或物品不存在）静默忽略，不改界面
-        if (result.item === null) return;
+    private registerEvents(): void {
+        this.unregisterEvents();
+        EventManager.instance.on(GameEvent.ORDER_COMPLETED, this.onOrderCompleted, this);
+        EventManager.instance.on(GameEvent.BASKET_FULL, this.onBasketFull, this);
+        EventManager.instance.on(GameEvent.LEVEL_REVIVE, this.onRevive, this);
+        EventManager.instance.on(GameEvent.LEVEL_RESTART, this.onRestart, this);
+    }
 
+    private unregisterEvents(): void {
+        EventManager.instance.off(GameEvent.ORDER_COMPLETED, this.onOrderCompleted, this);
+        EventManager.instance.off(GameEvent.BASKET_FULL, this.onBasketFull, this);
+        EventManager.instance.off(GameEvent.LEVEL_REVIVE, this.onRevive, this);
+        EventManager.instance.off(GameEvent.LEVEL_RESTART, this.onRestart, this);
+    }
+
+    private async refreshAllOrders(): Promise<void> {
+        const orders = this._model.activeOrders;
+        for (let i = 0; i < this._orderSlots.length; i++) {
+            const slot = this._orderSlots[i];
+            if (!slot) continue;
+            if (i >= this._model.unlockedOrderSlots) {
+                slot.setLockedAd(i);
+            } else {
+                await slot.setOrder(i, orders[i] || null);
+            }
+        }
+    }
+
+    private async refreshBasket(): Promise<void> {
+        const items = this._model.basketItems;
+        for (let i = 0; i < this._basketSlots.length; i++) {
+            const locked = i >= this._model.unlockedBasketSlots;
+            await this._basketSlots[i]?.setData(locked ? null : items[i] || null, locked);
+        }
+    }
+
+    private async onClickUnlockOrderSlot(slotIndex: number): Promise<void> {
+        if (slotIndex < 0 || slotIndex >= GameModel.MAX_ACTIVE_ORDERS) return;
+        if (slotIndex < this._model.unlockedOrderSlots) return;
+        void AudioManager.instance.playEffect('sound/clickButton');
+        const ok = await PlatformManager.instance.showRewardedVideoAd('unlock_order_slot');
+        AnalyticsMock.trackAdClick('unlock_order_slot', ok);
+        if (!ok) {
+            void LayerManager.instance.toast('广告未完整观看，无法解锁');
+            return;
+        }
+        if (this._model.unlockOrderSlot()) {
+            await this.refreshAllOrders();
+            await this.refreshBasket();
+            this.checkWinCondition();
+        }
+    }
+
+    private async onClickUnlockBasketSlot(): Promise<void> {
+        if (this._model.unlockedBasketSlots >= GameModel.MAX_BASKET_SLOTS) return;
+        void AudioManager.instance.playEffect('sound/clickButton');
+        const ok = await PlatformManager.instance.showRewardedVideoAd('unlock_basket_slot');
+        AnalyticsMock.trackAdClick('unlock_basket_slot', ok);
+        if (!ok) {
+            void LayerManager.instance.toast('广告未完整观看，无法解锁');
+            return;
+        }
+        if (this._model.unlockBasketSlot()) {
+            await this.refreshBasket();
+        }
+    }
+
+    private async onClickOrderMagnet(slotIndex: number): Promise<void> {
+        const order = this._model.activeOrders[slotIndex];
+        if (!order || order.completed) return;
+        void AudioManager.instance.playEffect('sound/clickButton');
+        const ok = await PlatformManager.instance.showRewardedVideoAd('order_fill_full');
+        AnalyticsMock.trackAdClick('order_fill_full', ok);
+        if (!ok) {
+            void LayerManager.instance.toast('广告未完整观看');
+            return;
+        }
+
+        const res = this._model.fillOrderFull(slotIndex);
+        if (!res) return;
+        let removed = 0;
+        const active = this._boardView?.getActiveItems() || [];
+        for (const item of active) {
+            if (removed >= res.needFromScene) break;
+            if (item.itemData && item.itemData.type === res.type) {
+                this._boardView?.removeItem(item);
+                if (item.node.isValid) item.node.destroy();
+                removed++;
+            }
+        }
+        this._orderSlots[slotIndex]?.refreshCount();
+        await this.refreshBasket();
+    }
+
+    private onSceneItemClicked(sceneItem: Part3Item): void {
+        if (!sceneItem.itemData) return;
         AudioManager.instance.vibrateShort();
 
-        if (this._boardView) {
-            this._boardView.removeItem(instanceId);
-        }
-        this._refreshLevelUI();
-
-        // 按点击结果播放对应音效
-        if (result.status === 'fail') {
+        const worldStart = sceneItem.node.getWorldPosition();
+        const res = this._model.handleSceneItemClick(sceneItem.itemData);
+        if (res.target === 'invalid') {
             void AudioManager.instance.playEffect('sound/clickError');
-        } else if (result.target === 'order') {
-            void AudioManager.instance.playEffect('sound/clickRight1');
-            if (result.completedOrderTypes.length > 0) {
-                void AudioManager.instance.playEffect('sound/clickRight1_end');
-            }
-        } else if (result.target === 'basket') {
+            return;
+        }
+        if (res.target === 'blocked') {
+            void AudioManager.instance.playEffect('sound/clickError');
+            return;
+        }
+
+        this._boardView?.removeItem(sceneItem);
+        const flyNode = sceneItem.node;
+        const flyParent = this._flyLayer || this.node;
+        flyNode.setParent(flyParent);
+
+        if (res.target === 'order') {
+            const effId = ConfigLoader.getItemEffect(sceneItem.itemData.assetId);
+            void AudioManager.instance.playEffect(effId ? `sound/${effId}` : 'sound/clickRight1');
+            const targetSlot = this._orderSlots[res.slotIndex];
+            const worldEnd = targetSlot ? targetSlot.node.getWorldPosition() : new Vec3(0, 500, 0);
+            ProjectileUtil.flyBezier(flyNode, worldStart, worldEnd, 0.32, 120, 0.4, () => {
+                if (flyNode.isValid) flyNode.destroy();
+                if (!this.isValid) return;
+                targetSlot?.refreshCount();
+                targetSlot?.playCollectPulse();
+                this.checkWinCondition();
+            });
+        } else {
             void AudioManager.instance.playEffect('sound/itemFallBox');
-        }
-
-        // 暂存篮快满提示（每次进关只提示一次）
-        if (
-            result.target === 'basket' &&
-            !this._fillBasketTipShown &&
-            this._model.basketCapacity > 1 &&
-            this._model.basketItems.length === this._model.basketCapacity - 1
-        ) {
-            this._fillBasketTipShown = true;
-            void LayerManager.instance.open(UIID.FillBasketTipPopup);
-        }
-
-        if (result.status === 'win') {
-            this._settleWin();
-        } else if (result.status === 'fail') {
-            EventManager.instance.emit(GameEvent.LEVEL_FAIL, 'basket_full');
-            AnalyticsMock.trackFinishLevel(
-                this._model.levelId,
-                false,
-                0,
-                Math.floor(this._model.elapsedSeconds)
-            );
-            void LayerManager.instance.open(UIID.FailPopup, { level: this._model.levelId });
-        }
-
-        this._updateClickStatus(result);
-        console.log(`[GameLayer] 点击物品 ${instanceId}，去向 ${result.target}，状态 ${result.status}`);
-    }
-
-    /** 按点击结果设置 StatusLabel 文案与颜色（胜利/失败优先于订单完成） */
-    private _updateClickStatus(result: ClickResult): void {
-        if (result.status === 'win') {
-            this._setStatus('通关成功！', 'success');
-            return;
-        }
-        if (result.status === 'fail') {
-            this._setStatus('暂存篮已满，挑战失败', 'error');
-            return;
-        }
-        if (result.completedOrderTypes.length > 0) {
-            const names = result.completedOrderTypes.map((type) => ConfigLoader.getItemTypeName(type)).join('、');
-            this._setStatus(`订单完成：${names}`, 'success');
-            return;
-        }
-        if (!result.item) return;
-        if (result.target === 'order') {
-            this._setStatus(`已交付：${ConfigLoader.getItemTypeName(result.item.type)}`, 'normal');
-            return;
-        }
-        if (result.target === 'basket') {
-            this._setStatus(
-                `已暂存：${ConfigLoader.getItemTypeName(result.item.type)}（${this._model.basketItems.length}/${this._model.basketCapacity}）`,
-                'normal'
-            );
+            const targetSlot = this._basketSlots[res.slotIndex];
+            const worldEnd = targetSlot ? targetSlot.node.getWorldPosition() : new Vec3(0, 399, 0);
+            ProjectileUtil.flyBezier(flyNode, worldStart, worldEnd, 0.3, 90, 0.35, async () => {
+                if (flyNode.isValid) flyNode.destroy();
+                if (!this.isValid) return;
+                await this.refreshBasket();
+                if (!this.isValid) return;
+                targetSlot?.playPopIn();
+                if (
+                    !this._fillBasketTipShown &&
+                    this._model.basketItems.length === this._model.unlockedBasketSlots - 1
+                ) {
+                    this._fillBasketTipShown = true;
+                    void LayerManager.instance.open(UIID.FillBasketTipPopup);
+                }
+            });
         }
     }
 
-    /** 结算胜利（物品点击通关与 GM 直接通关共用） */
-    private _settleWin(): void {
-        const levelId = this._model.levelId;
-        const stars = this._model.calculateStars();
-        const elapsed = Math.floor(this._model.elapsedSeconds);
-        EventManager.instance.emit(GameEvent.LEVEL_WIN, levelId, stars, elapsed);
-        UserData.instance.recordLevelWin(levelId, stars, elapsed);
-        const photo = ConfigLoader.albumPhotos.find((p) => p.level === levelId);
-        if (photo) UserData.instance.unlockPhoto(photo.photoId);
-        void AudioManager.instance.playEffect('sound/congratulations');
-        AnalyticsMock.trackFinishLevel(levelId, true, stars, elapsed);
-        void LayerManager.instance.open(UIID.WinPopup, {
-            level: levelId,
-            stars,
-            elapsed,
-            bg: this._currentConfig?.bg,
+    private onOrderCompleted(slotIndex: number): void {
+        void AudioManager.instance.playEffect('sound/clickRight1_end');
+        const slot = this._orderSlots[slotIndex];
+        slot?.playCompleteAnim(async () => {
+            if (!this.isValid) return;
+            const nextOrder = this._model.fillOrderSlot(slotIndex);
+            const flushed = nextOrder ? this._model.flushBasketForOrder(slotIndex) : [];
+            // 连续完成时，若 flush 已触发下一轮完成并替换了槽内订单，避免旧订单回写覆盖
+            if (this._model.activeOrders[slotIndex] === nextOrder) {
+                await slot?.setOrder(slotIndex, nextOrder);
+            }
+            if (!this.isValid) return;
+            if (flushed.length > 0) {
+                await this.refreshBasket();
+                slot?.refreshCount();
+            }
+            this.checkWinCondition();
         });
     }
 
-    /** GM 直接通关：失败时返回 false；成功后刷新界面、结算并打开 WinPopup */
-    public debugInstantWin(): boolean {
-        if (!this._model.forceWin()) return false;
-        this._refreshLevelUI();
-        this._settleWin();
-        this._setStatus('通关成功！', 'success');
-        return true;
+    private checkWinCondition(): void {
+        if (this._model.isAllOrdersCompleted() && !this._model.isSettled) {
+            const stars = this._model.settleWin();
+            void AudioManager.instance.playEffect('sound/congratulations');
+            AnalyticsMock.trackFinishLevel(
+                this._model.levelId,
+                true,
+                stars,
+                Math.floor(this._model.elapsedSeconds)
+            );
+            void LayerManager.instance.open(UIID.WinPopup, {
+                level: this._model.levelId,
+                stars,
+                elapsed: Math.floor(this._model.elapsedSeconds),
+                bg: this._model.levelConfig?.bg,
+            });
+        }
     }
 
-    private _setStatus(text: string, tone: StatusTone): void {
-        if (!this._statusLabel) return;
-        this._statusLabel.string = text;
-        if (tone === 'error') {
-            this._statusLabel.color = new Color(180, 60, 50, 255);
-        } else if (tone === 'success') {
-            this._statusLabel.color = new Color(60, 140, 80, 255);
-        } else {
-            this._statusLabel.color = new Color(120, 110, 100, 255);
+    private onBasketFull(): void {
+        void AudioManager.instance.playEffect('sound/clickError');
+        this._model.settleFail('basket_full');
+        AnalyticsMock.trackFinishLevel(
+            this._model.levelId,
+            false,
+            0,
+            Math.floor(this._model.elapsedSeconds)
+        );
+        void LayerManager.instance.open(UIID.FailPopup, { level: this._model.levelId });
+    }
+
+    private async onRevive(returned?: BasketSlotItem[]): Promise<void> {
+        if (!this.isValid) return;
+        if (returned && returned.length > 0) {
+            await this._boardView?.returnItemsToBoard(returned);
+            if (!this.isValid) return;
         }
+        await this.refreshBasket();
+    }
+
+    private async onRestart(): Promise<void> {
+        await this.enterLevel(this._model.levelId);
+    }
+
+    private async _restoreReturnedItems(returned: BasketSlotItem[]): Promise<void> {
+        if (!this.isValid) return;
+        await this._boardView?.returnItemsToBoard(returned);
+        if (!this.isValid) return;
+        await this.refreshBasket();
+    }
+
+    public onClickPause(): void {
+        void AudioManager.instance.playEffect('sound/clickButton');
+        this._model.isPaused = true;
+        void LayerManager.instance.open(UIID.SetPopup, { inGame: true });
     }
 }
