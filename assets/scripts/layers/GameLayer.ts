@@ -1,6 +1,9 @@
 import { _decorator, Button, Color, Graphics, Label, Layers, Node, UITransform } from 'cc';
+import { AudioManager } from '../core/AudioManager';
 import { ConfigLoader, LevelConfig } from '../core/ConfigLoader';
+import { EventManager, GameEvent } from '../core/EventManager';
 import { UserData } from '../core/UserData';
+import { AnalyticsMock } from '../platform/AnalyticsMock';
 import { ClickResult, GameModel } from '../game/GameModel';
 import { BoardView } from '../game/BoardView';
 import { BaseComp } from '../ui/BaseComp';
@@ -22,21 +25,28 @@ type StatusTone = 'normal' | 'error' | 'success';
  */
 @ccclass('GameLayer')
 export class GameLayer extends BaseComp {
+    public static current: GameLayer | null = null;
+
     private readonly _model = new GameModel();
     private _boardView: BoardView | null = null;
     private _titleLabel: Label | null = null;
+    private _timeLabel: Label | null = null;
     private _orderLabel: Label | null = null;
     private _basketTitleLabel: Label | null = null;
     private _statusLabel: Label | null = null;
     private _basketRoot: Node | null = null;
     private _enterToken = 0;
     private _currentConfig: LevelConfig | null = null;
+    private _fillBasketTipShown = false;
+    private _lastDisplayedSecond = -1;
 
     protected onLoad(): void {
         this._buildStaticUI();
     }
 
     public async onAdded(params?: { level?: number }): Promise<void> {
+        GameLayer.current = this;
+        EventManager.instance.on(GameEvent.LEVEL_RESTART, this._onRestartRequested, this);
         const levelId = params?.level ?? 1;
         try {
             await this.enterLevel(levelId);
@@ -48,9 +58,64 @@ export class GameLayer extends BaseComp {
     }
 
     public override onRemoved(): void {
+        if (GameLayer.current === this) {
+            GameLayer.current = null;
+        }
         super.onRemoved();
         // 页面关闭后使所有未完成的 enterLevel 请求过期，避免旧结果写回
         this._enterToken++;
+        EventManager.instance.off(GameEvent.LEVEL_RESTART, this._onRestartRequested, this);
+    }
+
+    protected override onDestroy(): void {
+        EventManager.instance.off(GameEvent.LEVEL_RESTART, this._onRestartRequested, this);
+        super.onDestroy();
+    }
+
+    protected update(dt: number): void {
+        this._model.tick(dt);
+        this._refreshTimeLabel();
+    }
+
+    public setPaused(paused: boolean): void {
+        this._model.isPaused = paused;
+    }
+
+    public getStarTimes(): { threeStarTime: number; twoStarTime: number } {
+        return {
+            threeStarTime: this._model.threeStarTime,
+            twoStarTime: this._model.twoStarTime,
+        };
+    }
+
+    public getCurrentLevel(): number {
+        return this._model.levelId;
+    }
+
+    public reviveFromFail(): boolean {
+        const returned = this._model.revive();
+        if (returned.length === 0 && this._model.status !== 'playing') return false;
+        void this._boardView?.restoreItems(returned);
+        this._refreshLevelUI();
+        this._setStatus('已复活，暂存篮物品已退回场景', 'normal');
+        return true;
+    }
+
+    public clearBasketToBoard(): boolean {
+        const returned = this._model.clearBasketToBoard();
+        if (returned.length === 0) return false;
+        void this._boardView?.restoreItems(returned);
+        this._refreshLevelUI();
+        this._setStatus('暂存篮已清空，物品已退回场景', 'normal');
+        return true;
+    }
+
+    public restartLevel(): Promise<void> {
+        return this.enterLevel(this._model.levelId);
+    }
+
+    private _onRestartRequested(): void {
+        void this.enterLevel(this._model.levelId);
     }
 
     /**
@@ -77,6 +142,8 @@ export class GameLayer extends BaseComp {
 
         this._currentConfig = config;
         this._model.initLevel(config);
+        this._fillBasketTipShown = false;
+        this._refreshTimeLabel(true);
         this._refreshLevelUI();
         if (this._boardView) {
             try {
@@ -111,6 +178,7 @@ export class GameLayer extends BaseComp {
         root.addChild(bg);
 
         this._titleLabel = this._createLabel(root, 'TitleLabel', '', 46, new Color(72, 52, 36, 255), 0, 660, 660, 70);
+        this._timeLabel = this._createLabel(root, 'TimeLabel', '00:00', 28, new Color(72, 52, 36, 255), 270, 660, 140, 50);
         this._orderLabel = this._createLabel(root, 'OrderLabel', '', 32, new Color(96, 72, 50, 255), 0, 570, 680, 60);
 
         this._createButton(
@@ -119,10 +187,25 @@ export class GameLayer extends BaseComp {
             -280,
             470,
             () => {
+                void AudioManager.instance.playEffect('sound/clickButton');
                 this.closeSelf();
                 void LayerManager.instance.open(UIID.HomeLayer);
             },
             180,
+            64
+        );
+
+        this._createButton(
+            root,
+            '设置',
+            280,
+            470,
+            () => {
+                void AudioManager.instance.playEffect('sound/clickButton');
+                this._model.isPaused = true;
+                void LayerManager.instance.open(UIID.SetPopup, { inGame: true });
+            },
+            160,
             64
         );
 
@@ -146,6 +229,16 @@ export class GameLayer extends BaseComp {
         this._basketRoot = basketRoot;
 
         this._statusLabel = this._createLabel(root, 'StatusLabel', '', 24, new Color(120, 110, 100, 255), 0, -730, 680, 40);
+    }
+
+    private _refreshTimeLabel(force = false): void {
+        if (!this._timeLabel) return;
+        const seconds = Math.floor(this._model.elapsedSeconds);
+        if (!force && seconds === this._lastDisplayedSecond) return;
+        this._lastDisplayedSecond = seconds;
+        const m = String(Math.floor(seconds / 60)).padStart(2, '0');
+        const s = String(seconds % 60).padStart(2, '0');
+        this._timeLabel.string = `${m}:${s}`;
     }
 
     private _refreshLevelUI(): void {
@@ -281,13 +374,63 @@ export class GameLayer extends BaseComp {
         // 无效点击（状态不允许或物品不存在）静默忽略，不改界面
         if (result.item === null) return;
 
+        AudioManager.instance.vibrateShort();
+
         if (this._boardView) {
             this._boardView.removeItem(instanceId);
         }
         this._refreshLevelUI();
-        if (result.status === 'win') {
-            UserData.instance.completeLevel(this._model.levelId);
+
+        // 按点击结果播放对应音效
+        if (result.status === 'fail') {
+            void AudioManager.instance.playEffect('sound/clickError');
+        } else if (result.target === 'order') {
+            void AudioManager.instance.playEffect('sound/clickRight1');
+            if (result.completedOrderTypes.length > 0) {
+                void AudioManager.instance.playEffect('sound/clickRight1_end');
+            }
+        } else if (result.target === 'basket') {
+            void AudioManager.instance.playEffect('sound/itemFallBox');
         }
+
+        // 暂存篮快满提示（每次进关只提示一次）
+        if (
+            result.target === 'basket' &&
+            !this._fillBasketTipShown &&
+            this._model.basketCapacity > 1 &&
+            this._model.basketItems.length === this._model.basketCapacity - 1
+        ) {
+            this._fillBasketTipShown = true;
+            void LayerManager.instance.open(UIID.FillBasketTipPopup);
+        }
+
+        if (result.status === 'win') {
+            const levelId = this._model.levelId;
+            const stars = this._model.calculateStars();
+            const elapsed = Math.floor(this._model.elapsedSeconds);
+            EventManager.instance.emit(GameEvent.LEVEL_WIN, levelId, stars, elapsed);
+            UserData.instance.recordLevelWin(levelId, stars, elapsed);
+            const photo = ConfigLoader.albumPhotos.find((p) => p.level === levelId);
+            if (photo) UserData.instance.unlockPhoto(photo.photoId);
+            void AudioManager.instance.playEffect('sound/congratulations');
+            AnalyticsMock.trackFinishLevel(levelId, true, stars, elapsed);
+            void LayerManager.instance.open(UIID.WinPopup, {
+                level: levelId,
+                stars,
+                elapsed,
+                bg: this._currentConfig?.bg,
+            });
+        } else if (result.status === 'fail') {
+            EventManager.instance.emit(GameEvent.LEVEL_FAIL, 'basket_full');
+            AnalyticsMock.trackFinishLevel(
+                this._model.levelId,
+                false,
+                0,
+                Math.floor(this._model.elapsedSeconds)
+            );
+            void LayerManager.instance.open(UIID.FailPopup, { level: this._model.levelId });
+        }
+
         this._updateClickStatus(result);
         console.log(`[GameLayer] 点击物品 ${instanceId}，去向 ${result.target}，状态 ${result.status}`);
     }
@@ -331,5 +474,4 @@ export class GameLayer extends BaseComp {
             this._statusLabel.color = new Color(120, 110, 100, 255);
         }
     }
-
 }

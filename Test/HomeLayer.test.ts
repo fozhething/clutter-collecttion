@@ -1,13 +1,15 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { Label, Node } from 'cc';
+import { AudioClip, AudioSource, Label, Node } from 'cc';
+import { AudioManager } from '../assets/scripts/core/AudioManager';
 import { EventManager, GameEvent } from '../assets/scripts/core/EventManager';
 import { UserData } from '../assets/scripts/core/UserData';
 import { HomeLayer } from '../assets/scripts/layers/HomeLayer';
+import { PlatformManager } from '../assets/scripts/platform/PlatformManager';
 import { UIID } from '../assets/scripts/ui/GameUIConfig';
 import { LayerManager } from '../assets/scripts/ui/LayerManager';
-import { resetMock, waitFor } from './helpers';
+import { bundleCalls, installDefaultBundleLoader, resetMock, waitFor } from './helpers';
 
 const OTHER_LOGOS = [
     'img_zjkx',
@@ -23,10 +25,19 @@ const OTHER_LOGOS = [
 
 const created: HomeLayer[] = [];
 
+function resetAudio(): any {
+    const am: any = AudioManager.instance;
+    am._musicSource = null;
+    am._effectSource = null;
+    am._clipCache.clear();
+    return am;
+}
+
 beforeEach(() => {
     resetMock();
     UserData.instance.reset();
     LayerManager.instance.reset();
+    resetAudio();
 });
 
 afterEach(() => {
@@ -119,7 +130,7 @@ function createHomeNode(): {
     };
 }
 
-test('onAdded 显示/隐藏规则与刷新显示：第 1 关、能量 5、已满、相册未读角标隐藏', () => {
+test('onAdded 显示/隐藏规则与刷新显示：第 1 关、体力 5、已满、相册未读角标隐藏', () => {
     const { root, comp, labels, nodes } = createHomeNode();
     comp.uiId = UIID.HomeLayer;
 
@@ -140,11 +151,10 @@ test('onAdded 显示/隐藏规则与刷新显示：第 1 关、能量 5、已满
     assert.equal(nodes.albumUnread.active, false);
 
     // 进度变化事件触发刷新
-    UserData.instance.completeLevel(1);
+    UserData.instance.recordLevelWin(1, 3, 0);
     assert.equal(labels.labLevel.string, '第 2 关');
 
-    UserData.instance.data.unlockedPhotos.push('photo-001');
-    EventManager.instance.emit(GameEvent.ALBUM_PHOTO_UNLOCKED);
+    UserData.instance.unlockPhoto('photo-001');
     assert.equal(nodes.albumUnread.active, true);
 
     UserData.instance.data.energy = 3;
@@ -152,7 +162,65 @@ test('onAdded 显示/隐藏规则与刷新显示：第 1 关、能量 5、已满
     assert.equal(labels.labEnergy.string, '3');
 });
 
-test('点击 btnStart：以当前关打开 GameLayer 并关闭 HomeLayer', async () => {
+test('refreshUI 体力未满时 labTime 按 5 分钟恢复周期显示 mm:ss 倒计时', () => {
+    const originalNow = Date.now;
+    const nowMs = 1_700_000_000_000;
+    Date.now = () => nowMs;
+    try {
+        const { comp, labels } = createHomeNode();
+        UserData.instance.data.energy = 3;
+        UserData.instance.data.lastEnergyRecoverTime = nowMs / 1000 - 100;
+        comp.onAdded();
+        assert.equal(labels.labEnergy.string, '3');
+        assert.equal(labels.labTime.string, '03:20');
+
+        UserData.instance.data.lastEnergyRecoverTime = nowMs / 1000 - 250;
+        EventManager.instance.emit(GameEvent.ENERGY_CHANGED);
+        assert.equal(labels.labTime.string, '00:50');
+    } finally {
+        Date.now = originalNow;
+    }
+});
+
+test('点击 btnStart：消耗 1 点体力并派发 ENERGY_CHANGED，以当前关打开 GameLayer 并关闭 HomeLayer', async () => {
+    const lm = LayerManager.instance;
+    const opened: Array<{ id: UIID; params: any }> = [];
+    const closed: UIID[] = [];
+    const originalOpen = lm.open.bind(lm);
+    const originalClose = lm.close.bind(lm);
+    lm.open = (async (id: UIID, params?: any) => {
+        opened.push({ id, params });
+        return null;
+    }) as any;
+    lm.close = ((id: UIID) => {
+        closed.push(id);
+    }) as any;
+    let energyEvents = 0;
+    const onEnergy = () => {
+        energyEvents++;
+    };
+    EventManager.instance.on(GameEvent.ENERGY_CHANGED, onEnergy);
+    try {
+        const { comp, nodes } = createHomeNode();
+        comp.uiId = UIID.HomeLayer;
+        comp.onAdded();
+        UserData.instance.data.currentLevel = 3;
+
+        nodes.btnStart.emit(Node.EventType.TOUCH_END);
+        await waitFor(() => opened.length === 1 && closed.length === 1, '未触发开始游戏流程');
+
+        assert.equal(UserData.instance.data.energy, 4);
+        assert.equal(energyEvents, 1);
+        assert.deepEqual(opened, [{ id: UIID.GameLayer, params: { level: 3 } }]);
+        assert.deepEqual(closed, [UIID.HomeLayer]);
+    } finally {
+        EventManager.instance.off(GameEvent.ENERGY_CHANGED, onEnergy);
+        lm.open = originalOpen;
+        lm.close = originalClose;
+    }
+});
+
+test('体力为 0 时点击 btnStart：打开 AddEnergyPopup，不进入玩法也不关闭首页', async () => {
     const lm = LayerManager.instance;
     const opened: Array<{ id: UIID; params: any }> = [];
     const closed: UIID[] = [];
@@ -169,62 +237,109 @@ test('点击 btnStart：以当前关打开 GameLayer 并关闭 HomeLayer', async
         const { comp, nodes } = createHomeNode();
         comp.uiId = UIID.HomeLayer;
         comp.onAdded();
-        UserData.instance.data.currentLevel = 3;
-        EventManager.instance.emit(GameEvent.LEVEL_PROGRESS_CHANGED);
+        UserData.instance.data.energy = 0;
 
         nodes.btnStart.emit(Node.EventType.TOUCH_END);
-        await waitFor(() => opened.length === 1 && closed.length === 1, '未触发开始游戏流程');
+        await waitFor(() => opened.length === 1, '体力不足未打开加体力弹窗');
 
-        assert.deepEqual(opened, [{ id: UIID.GameLayer, params: { level: 3 } }]);
-        assert.deepEqual(closed, [UIID.HomeLayer]);
+        assert.deepEqual(opened, [{ id: UIID.AddEnergyPopup, params: undefined }]);
+        assert.deepEqual(closed, []);
+        assert.equal(UserData.instance.data.energy, 0);
     } finally {
         lm.open = originalOpen;
         lm.close = originalClose;
     }
 });
 
-test('点击 btnMoreLevel 打开 LevelLayer', async () => {
+test('点击 btnMoreLevel 打开 LevelLayer，相册/排行/设置/加体力打开对应弹窗，侧边栏 toast，分享调用平台', async () => {
+    installDefaultBundleLoader();
     const lm = LayerManager.instance;
-    const opened: UIID[] = [];
+    const opened: Array<{ id: UIID; params: any }> = [];
+    const toasts: string[] = [];
+    const shareCalls: string[] = [];
     const originalOpen = lm.open.bind(lm);
-    lm.open = (async (id: UIID) => {
-        opened.push(id);
+    const originalToast = lm.toast.bind(lm);
+    const originalShare = PlatformManager.instance.shareAppMessage.bind(PlatformManager.instance);
+    lm.open = (async (id: UIID, params?: any) => {
+        opened.push({ id, params });
         return null;
     }) as any;
-    try {
-        const { comp, nodes } = createHomeNode();
-        comp.onAdded();
-        nodes.btnMoreLevel.emit(Node.EventType.TOUCH_END);
-        await waitFor(() => opened.includes(UIID.LevelLayer), '未打开 LevelLayer');
-        assert.deepEqual(opened, [UIID.LevelLayer]);
-    } finally {
-        lm.open = originalOpen;
-    }
-});
-
-test('其余入口（相册/排行/设置/侧边栏/分享/能量）点击提示暂未开放', async () => {
-    const lm = LayerManager.instance;
-    const toasts: string[] = [];
-    const originalToast = lm.toast.bind(lm);
     lm.toast = (async (message: string) => {
         toasts.push(message);
     }) as any;
+    PlatformManager.instance.shareAppMessage = (async (query = '') => {
+        shareCalls.push(query);
+        return true;
+    }) as any;
     try {
-        const { comp, nodes } = createHomeNode();
+        const { root, comp, nodes } = createHomeNode();
+        comp.uiId = UIID.HomeLayer;
+        AudioManager.instance.init(root);
         comp.onAdded();
-        for (const node of [
-            nodes.btnAlbum,
-            nodes.btnRank,
-            nodes.btnSet,
-            nodes.btnSidebar,
-            nodes.btnShare,
-            nodes.ndEnergy,
-        ]) {
-            node.emit(Node.EventType.TOUCH_END);
-        }
-        await waitFor(() => toasts.length === 6, '未触发全部暂未开放提示');
-        assert.deepEqual(toasts, ['暂未开放', '暂未开放', '暂未开放', '暂未开放', '暂未开放', '暂未开放']);
+
+        nodes.btnAlbum.emit(Node.EventType.TOUCH_END);
+        nodes.btnRank.emit(Node.EventType.TOUCH_END);
+        nodes.btnSet.emit(Node.EventType.TOUCH_END);
+        nodes.btnSidebar.emit(Node.EventType.TOUCH_END);
+        nodes.btnShare.emit(Node.EventType.TOUCH_END);
+        nodes.ndEnergy.emit(Node.EventType.TOUCH_END);
+        nodes.btnMoreLevel.emit(Node.EventType.TOUCH_END);
+
+        await waitFor(
+            () =>
+                opened.length === 5 &&
+                toasts.length === 1 &&
+                shareCalls.length === 1 &&
+                (AudioManager.instance as any)._effectSource.oneShotCalls.length >= 7,
+            '首页入口点击未全部生效'
+        );
+
+        assert.deepEqual(opened, [
+            { id: UIID.AlbumLayer, params: undefined },
+            { id: UIID.RankPopup, params: undefined },
+            { id: UIID.SetPopup, params: { inGame: false } },
+            { id: UIID.AddEnergyPopup, params: undefined },
+            { id: UIID.LevelLayer, params: undefined },
+        ]);
+        assert.deepEqual(toasts, ['暂未开放']);
+        assert.deepEqual(shareCalls, ['']);
+        const effectSource = (AudioManager.instance as any)._effectSource as any;
+        assert.equal(effectSource.oneShotCalls.length, 7);
+        assert.ok(
+            bundleCalls().some(
+                (call) => call.bundle === 'assets_level' && call.path === 'sound/clickButton' && call.type === AudioClip
+            )
+        );
     } finally {
+        lm.open = originalOpen;
         lm.toast = originalToast;
+        PlatformManager.instance.shareAppMessage = originalShare;
+    }
+});
+
+test('onAdded 显示 Banner 并注册每秒刷新，onRemoved 隐藏 Banner 并取消定时刷新', () => {
+    const showCalls: number[] = [];
+    const hideCalls: number[] = [];
+    const originalShow = PlatformManager.instance.showBannerAd.bind(PlatformManager.instance);
+    const originalHide = PlatformManager.instance.hideBannerAd.bind(PlatformManager.instance);
+    PlatformManager.instance.showBannerAd = () => {
+        showCalls.push(1);
+    };
+    PlatformManager.instance.hideBannerAd = () => {
+        hideCalls.push(1);
+    };
+    try {
+        const { comp } = createHomeNode();
+        comp.onAdded();
+        assert.equal(showCalls.length, 1);
+        assert.equal(hideCalls.length, 0);
+        assert.equal((comp as any).isScheduled((comp as any).refreshUI), true);
+
+        comp.onRemoved();
+        assert.equal(hideCalls.length, 1);
+        assert.equal((comp as any).isScheduled((comp as any).refreshUI), false);
+    } finally {
+        PlatformManager.instance.showBannerAd = originalShow;
+        PlatformManager.instance.hideBannerAd = originalHide;
     }
 });

@@ -28,6 +28,8 @@ export class BoardView extends Component {
     private _itemsRoot: Node | null = null;
     private _touchHandlers = new Map<Node, () => void>();
     private _buildToken = 0;
+    /** 当前关卡配置的原始物品信息，供退回场景时按原坐标/缩放/角度还原 */
+    private _contentMap = new Map<string, ContentConfig>();
 
     /** 按 instanceId 移除并销毁单个物品节点 */
     public removeItem(instanceId: string): boolean {
@@ -50,6 +52,11 @@ export class BoardView extends Component {
         this._ensureStage();
         this._clearItems();
 
+        this._contentMap = new Map<string, ContentConfig>();
+        for (const entry of level.content || []) {
+            this._contentMap.set(entry.instanceId, entry);
+        }
+
         const bgFrame = await this._loadBackgroundSprite(level.bg);
         if (token !== this._buildToken || !this.isValid) return;
 
@@ -71,6 +78,57 @@ export class BoardView extends Component {
             if (!result.node) continue;
             items.addChild(result.node);
             result.node.setSiblingIndex(i);
+            this._bindTouch(result.node, result.instanceId);
+        }
+    }
+
+    /**
+     * 把被退回场景的物品（instanceId/type/assetId）按原始配置重新生成到 Items 容器并绑定点击。
+     * 异步加载期间若发生新的 buildBoard 或组件销毁，则放弃本次恢复结果。
+     */
+    public async restoreItems(items: { instanceId: string; type: string; assetId: string }[]): Promise<void> {
+        if (!items || items.length === 0) return;
+        const token = this._buildToken;
+        const pending: ContentConfig[] = [];
+
+        for (const entry of items) {
+            const cfg = this._contentMap.get(entry.instanceId);
+            if (!cfg) {
+                console.warn(`[BoardView] restoreItems 找不到原始配置：${entry.instanceId}`);
+                continue;
+            }
+            if (this._itemsRoot?.getChildByName(entry.instanceId)) {
+                console.warn(`[BoardView] restoreItems 物品节点已存在：${entry.instanceId}`);
+                continue;
+            }
+            pending.push(cfg);
+        }
+        if (pending.length === 0) return;
+
+        const results = await Promise.all(pending.map((cfg) => this._createItemNode(cfg)));
+        if (token !== this._buildToken || !this.isValid) {
+            for (const result of results) {
+                if (result.node) result.node.destroy();
+            }
+            return;
+        }
+
+        const itemsRoot = this._itemsRoot;
+        if (!itemsRoot) {
+            for (const result of results) {
+                if (result.node) result.node.destroy();
+            }
+            return;
+        }
+
+        for (const result of results) {
+            if (!result.node) continue;
+            if (itemsRoot.getChildByName(result.instanceId)) {
+                result.node.destroy();
+                continue;
+            }
+            itemsRoot.addChild(result.node);
+            result.node.setSiblingIndex(itemsRoot.children.length - 1);
             this._bindTouch(result.node, result.instanceId);
         }
     }

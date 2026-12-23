@@ -1,18 +1,28 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { Button, Label, Layout, Mask, Node, UIOpacity, UITransform } from 'cc';
+import { AudioSource, Button, Label, Layout, Mask, Node, UIOpacity, UITransform } from 'cc';
+import { AudioManager } from '../assets/scripts/core/AudioManager';
 import { ConfigLoader } from '../assets/scripts/core/ConfigLoader';
+import { EventManager, GameEvent } from '../assets/scripts/core/EventManager';
 import { UserData } from '../assets/scripts/core/UserData';
 import { LevelLayer } from '../assets/scripts/layers/LevelLayer';
 import { UIID } from '../assets/scripts/ui/GameUIConfig';
 import { LayerManager } from '../assets/scripts/ui/LayerManager';
 import { installDefaultBundleLoader, resetMock, waitFor } from './helpers';
 
+function resetAudio(): void {
+    const am: any = AudioManager.instance;
+    am._musicSource = null;
+    am._effectSource = null;
+    am._clipCache.clear();
+}
+
 beforeEach(async () => {
     resetMock();
     UserData.instance.reset();
     LayerManager.instance.reset();
+    resetAudio();
     installDefaultBundleLoader();
     await ConfigLoader.loadAll();
 });
@@ -124,11 +134,15 @@ test('解锁状态与星级：已解锁项显示完整信息，未解锁项显�
     assert.equal(locked.getChildByName('labTime')!.active, false);
 });
 
-test('点击已解锁关卡打开 GameLayer 并关闭 LevelLayer/HomeLayer，点击未解锁关卡 toast 提示', async () => {
+test('点击已解锁关卡消耗 1 体力并打开 GameLayer、关闭 LevelLayer/HomeLayer；点击未解锁关卡 toast 提示', async () => {
     const lm = LayerManager.instance;
     const opened: Array<{ id: UIID; params: any }> = [];
     const closed: UIID[] = [];
     const toasts: string[] = [];
+    let energyEvents = 0;
+    const onEnergy = () => {
+        energyEvents++;
+    };
     const originalOpen = lm.open.bind(lm);
     const originalClose = lm.close.bind(lm);
     const originalToast = lm.toast.bind(lm);
@@ -142,6 +156,7 @@ test('点击已解锁关卡打开 GameLayer 并关闭 LevelLayer/HomeLayer，点
     lm.toast = (async (message: string) => {
         toasts.push(message);
     }) as any;
+    EventManager.instance.on(GameEvent.ENERGY_CHANGED, onEnergy);
     try {
         const { root, comp } = createLevelNode();
         comp.onAdded();
@@ -151,6 +166,8 @@ test('点击已解锁关卡打开 GameLayer 并关闭 LevelLayer/HomeLayer，点
         await waitFor(() => opened.length === 1 && closed.length === 2, '点击已解锁关卡未完成跳转');
         assert.deepEqual(opened, [{ id: UIID.GameLayer, params: { level: 1 } }]);
         assert.deepEqual(closed, [UIID.LevelLayer, UIID.HomeLayer]);
+        assert.equal(UserData.instance.data.energy, 4);
+        assert.equal(energyEvents, 1);
 
         // 重新渲染后点击锁定关卡
         comp.onAdded();
@@ -158,10 +175,90 @@ test('点击已解锁关卡打开 GameLayer 并关闭 LevelLayer/HomeLayer，点
         await waitFor(() => toasts.length === 1, '未提示前置关卡');
         assert.deepEqual(toasts, ['请先通关前置关卡']);
         assert.equal(opened.length, 1);
+        assert.equal(UserData.instance.data.energy, 4);
     } finally {
+        EventManager.instance.off(GameEvent.ENERGY_CHANGED, onEnergy);
         lm.open = originalOpen;
         lm.close = originalClose;
         lm.toast = originalToast;
+    }
+});
+
+test('体力为 0 时点击已解锁关卡打开 AddEnergyPopup，不进入关卡也不关闭当前页', async () => {
+    const lm = LayerManager.instance;
+    const opened: Array<{ id: UIID; params: any }> = [];
+    const closed: UIID[] = [];
+    const originalOpen = lm.open.bind(lm);
+    const originalClose = lm.close.bind(lm);
+    lm.open = (async (id: UIID, params?: any) => {
+        opened.push({ id, params });
+        return null;
+    }) as any;
+    lm.close = ((id: UIID) => {
+        closed.push(id);
+    }) as any;
+    try {
+        const { root, comp } = createLevelNode();
+        comp.onAdded();
+        UserData.instance.data.energy = 0;
+
+        gridOf(root).children[0].emit(Button.EventType.CLICK);
+        await waitFor(() => opened.length === 1, '体力不足未打开加体力弹窗');
+
+        assert.deepEqual(opened, [{ id: UIID.AddEnergyPopup, params: undefined }]);
+        assert.deepEqual(closed, []);
+        assert.equal(UserData.instance.data.energy, 0);
+    } finally {
+        lm.open = originalOpen;
+        lm.close = originalClose;
+    }
+});
+
+test('选关页音效：翻页与关闭播放 clickButton，锁定关卡提示前播放 clickError', async () => {
+    const lm = LayerManager.instance;
+    const toasts: string[] = [];
+    const closed: UIID[] = [];
+    const originalToast = lm.toast.bind(lm);
+    const originalClose = lm.close.bind(lm);
+    lm.toast = (async (message: string) => {
+        toasts.push(message);
+    }) as any;
+    lm.close = ((id: UIID) => {
+        closed.push(id);
+    }) as any;
+    try {
+        const { root, comp } = createLevelNode();
+        AudioManager.instance.init(root);
+        comp.onAdded();
+
+        const next = root.getChildByPath('ndTop/ndPagination/btnNext')!;
+        next.emit(Button.EventType.CLICK);
+        await waitFor(
+            () => ((AudioManager.instance as any)._effectSource as any).oneShotCalls.length >= 1,
+            '翻页未播放音效'
+        );
+
+        gridOf(root).children[1].emit(Button.EventType.CLICK);
+        await waitFor(() => toasts.length === 1, '锁定关卡未提示');
+        await waitFor(
+            () => ((AudioManager.instance as any)._effectSource as any).oneShotCalls.length >= 2,
+            '锁定关卡未播放错误音效'
+        );
+
+        root.getChildByPath('ndTop/btnExit')!.emit(Node.EventType.TOUCH_END);
+        await waitFor(
+            () => ((AudioManager.instance as any)._effectSource as any).oneShotCalls.length >= 3,
+            '关闭按钮未播放音效'
+        );
+        const clips = ((AudioManager.instance as any)._effectSource as any).oneShotCalls.map(
+            (call) => call.clip.name
+        );
+        assert.deepEqual(clips, ['sound/clickButton', 'sound/clickError', 'sound/clickButton']);
+        assert.deepEqual(toasts, ['请先通关前置关卡']);
+        assert.deepEqual(closed, [UIID.LevelLayer]);
+    } finally {
+        lm.toast = originalToast;
+        lm.close = originalClose;
     }
 });
 
@@ -207,30 +304,31 @@ test('初始页按 currentLevel 定位（currentLevel=13 → 第 2 页）', () =
     assert.equal(gridOf(root).children[0].getChildByName('labLevel')!.getComponent(Label)!.string, '第13关');
 });
 
-test('btnExit 触发 closeSelf，btnDetail 提示暂未开放', async () => {
+test('btnExit 触发 closeSelf 并播放音效，btnDetail 打开 StarStandardPopup', async () => {
     const lm = LayerManager.instance;
     const closed: UIID[] = [];
-    const toasts: string[] = [];
+    const opened: Array<{ id: UIID; params: any }> = [];
     const originalClose = lm.close.bind(lm);
-    const originalToast = lm.toast.bind(lm);
+    const originalOpen = lm.open.bind(lm);
     lm.close = ((id: UIID) => {
         closed.push(id);
     }) as any;
-    lm.toast = (async (message: string) => {
-        toasts.push(message);
+    lm.open = (async (id: UIID, params?: any) => {
+        opened.push({ id, params });
+        return null;
     }) as any;
     try {
         const { root, comp } = createLevelNode();
         comp.onAdded();
 
+        root.getChildByPath('ndTop/btnDetail')!.emit(Node.EventType.TOUCH_END);
+        await waitFor(() => opened.length === 1, 'btnDetail 未打开星级标准弹窗');
+        assert.deepEqual(opened, [{ id: UIID.StarStandardPopup, params: undefined }]);
+
         root.getChildByPath('ndTop/btnExit')!.emit(Node.EventType.TOUCH_END);
         assert.deepEqual(closed, [UIID.LevelLayer]);
-
-        root.getChildByPath('ndTop/btnDetail')!.emit(Node.EventType.TOUCH_END);
-        await waitFor(() => toasts.length === 1, 'btnDetail 未触发 toast');
-        assert.deepEqual(toasts, ['暂未开放']);
     } finally {
         lm.close = originalClose;
-        lm.toast = originalToast;
+        lm.open = originalOpen;
     }
 });

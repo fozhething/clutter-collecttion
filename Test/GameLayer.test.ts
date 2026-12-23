@@ -1,7 +1,9 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { Button, Label, Node, SpriteFrame, UITransform } from 'cc';
+import { AudioClip, AudioSource, Button, Label, Node, SpriteFrame, UITransform } from 'cc';
+import { AudioManager } from '../assets/scripts/core/AudioManager';
+import { ConfigLoader } from '../assets/scripts/core/ConfigLoader';
 import { EventManager, GameEvent } from '../assets/scripts/core/EventManager';
 import { UserData } from '../assets/scripts/core/UserData';
 import { GameLayer } from '../assets/scripts/layers/GameLayer';
@@ -14,9 +16,20 @@ let originalError: typeof console.error;
 let logs: string[];
 let errors: string[];
 
+function resetAudio(): any {
+    const am: any = AudioManager.instance;
+    am._musicSource = null;
+    am._effectSource = null;
+    am._clipCache.clear();
+    return am;
+}
+
 beforeEach(() => {
     resetMock();
     UserData.instance.reset();
+    LayerManager.instance.reset();
+    (GameLayer as any).current = null;
+    resetAudio();
     logs = [];
     errors = [];
     originalLog = console.log;
@@ -461,5 +474,413 @@ test('通关后推进 UserData 进度并派发事件，胜利后继续点击不�
         assert.equal(progressEvents, 1);
     } finally {
         EventManager.instance.off(GameEvent.LEVEL_PROGRESS_CHANGED, onProgress);
+    }
+});
+
+// ===================== 第五阶段：计时、结算、弹窗、复活与音效 =====================
+
+function failLevelConfig(): any {
+    return {
+        bgPosX: 0,
+        bg: '1',
+        levelName: '失败测试',
+        order: [
+            { type: 1, count: 1 },
+            { type: 2, count: 1 },
+        ],
+        content: [
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '1-1', x: 0, y: 0 },
+        ],
+    };
+}
+
+function withStubOpen(): {
+    opened: Array<{ id: UIID; params: any }>;
+    restore: () => void;
+} {
+    const lm = LayerManager.instance;
+    const opened: Array<{ id: UIID; params: any }> = [];
+    const originalOpen = lm.open.bind(lm);
+    lm.open = (async (id: UIID, params?: any) => {
+        opened.push({ id, params });
+        return null;
+    }) as any;
+    return {
+        opened,
+        restore: () => {
+            lm.open = originalOpen;
+        },
+    };
+}
+
+test('通关结算：记录星级/最佳用时/解锁下一关/相册，WinPopup 收到 level/stars/elapsed/bg', async () => {
+    const custom = {
+        bgPosX: 0,
+        bg: '1',
+        levelName: '结算测试',
+        order: [{ type: 1, count: 1 }],
+        content: [
+            { id: '1-1', x: 0, y: 0 },
+            { id: '2-1', x: 0, y: 0 },
+        ],
+    };
+    installDefaultBundleLoader({ customLevels: { 1: custom }, prefabForMissing: true });
+    const stub = withStubOpen();
+    const originalPhotos = ConfigLoader.albumPhotos;
+    const winEvents: any[] = [];
+    const photoEvents: string[] = [];
+    const onWin = (...args: any[]) => winEvents.push(args);
+    const onPhoto = (id: string) => photoEvents.push(id);
+    EventManager.instance.on(GameEvent.LEVEL_WIN, onWin);
+    EventManager.instance.on(GameEvent.ALBUM_PHOTO_UNLOCKED, onPhoto);
+    try {
+        const { root, layer } = await bootLayer({ level: 1 });
+        ConfigLoader.albumPhotos = [
+            ...ConfigLoader.albumPhotos,
+            {
+                level: 1,
+                photoId: 'photo-test-1',
+                theme: 1,
+                themeName: '测试主题',
+                slot: 1,
+                image: 'texture/album/img_photo_1',
+            },
+        ];
+        assert.equal(labelText(root, 'TimeLabel'), '00:00');
+        (layer as any).update(12.5);
+        assert.equal(labelText(root, 'TimeLabel'), '00:12');
+
+        clickItemNode(root, '1-1#0');
+
+        assert.equal(labelText(root, 'StatusLabel'), '通关成功！');
+        assert.equal(UserData.instance.data.levelStars[1], 3);
+        assert.equal(UserData.instance.data.levelBestTimes[1], 12);
+        assert.equal(UserData.instance.data.maxUnlockedLevel, 2);
+        assert.equal(UserData.instance.data.currentLevel, 2);
+        assert.deepEqual(winEvents, [[1, 3, 12]]);
+        assert.deepEqual(photoEvents, ['photo-test-1']);
+        assert.ok(UserData.instance.data.unlockedPhotos.includes('photo-test-1'));
+        const winCall = stub.opened.find((call) => call.id === UIID.WinPopup);
+        assert.ok(winCall);
+        assert.deepEqual(winCall!.params, { level: 1, stars: 3, elapsed: 12, bg: '1' });
+    } finally {
+        ConfigLoader.albumPhotos = originalPhotos;
+        EventManager.instance.off(GameEvent.LEVEL_WIN, onWin);
+        EventManager.instance.off(GameEvent.ALBUM_PHOTO_UNLOCKED, onPhoto);
+        stub.restore();
+    }
+});
+
+test('失败结算：篮满后状态 fail、isSettled、派发 LEVEL_FAIL 并打开 FailPopup', async () => {
+    installDefaultBundleLoader({ customLevels: { 90: failLevelConfig() }, prefabForMissing: true });
+    const stub = withStubOpen();
+    const failEvents: any[] = [];
+    const onFail = (...args: any[]) => failEvents.push(args);
+    EventManager.instance.on(GameEvent.LEVEL_FAIL, onFail);
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        for (let i = 0; i < 6; i++) {
+            clickItemNode(root, `3-1#${i}`);
+        }
+
+        assert.equal(labelText(root, 'StatusLabel'), '暂存篮已满，挑战失败');
+        assert.equal((layer as any)._model.status, 'fail');
+        assert.equal((layer as any)._model.isSettled, true);
+        assert.deepEqual(failEvents, [['basket_full']]);
+        const failCall = stub.opened.find((call) => call.id === UIID.FailPopup);
+        assert.ok(failCall);
+        assert.deepEqual(failCall!.params, { level: 90 });
+    } finally {
+        EventManager.instance.off(GameEvent.LEVEL_FAIL, onFail);
+        stub.restore();
+    }
+});
+
+test('篮满提示：暂存篮到达容量-1 时首次打开 FillBasketTipPopup，再放入不重复打开，重进关卡后重置', async () => {
+    const level = {
+        bgPosX: 0,
+        bg: '1',
+        levelName: '提示测试',
+        order: [{ type: 1, count: 1 }],
+        content: [
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+        ],
+    };
+    installDefaultBundleLoader({ customLevels: { 90: level }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        for (let i = 0; i < 4; i++) {
+            clickItemNode(root, `3-1#${i}`);
+        }
+        assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：4/5');
+        assert.equal(stub.opened.filter((call) => call.id === UIID.FillBasketTipPopup).length, 1);
+
+        clickItemNode(root, '3-1#4');
+        assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：5/5');
+        assert.equal(stub.opened.filter((call) => call.id === UIID.FillBasketTipPopup).length, 1);
+
+        await layer.enterLevel(90);
+        for (let i = 0; i < 4; i++) {
+            clickItemNode(root, `3-1#${i}`);
+        }
+        assert.equal(stub.opened.filter((call) => call.id === UIID.FillBasketTipPopup).length, 2);
+    } finally {
+        stub.restore();
+    }
+});
+
+test('Button_设置：点击后暂停并打开 SetPopup {inGame:true}，暂停期间点击物品无效', async () => {
+    installDefaultBundleLoader({ customLevels: { 90: makeCustomWinLevel() }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        const setButton = root.getChildByName('Button_设置');
+        assert.ok(setButton, '应存在 Button_设置 节点');
+        setButton!.emit(Button.EventType.CLICK);
+
+        assert.equal((layer as any)._model.isPaused, true);
+        const openCall = stub.opened.find((call) => call.id === UIID.SetPopup);
+        assert.ok(openCall);
+        assert.deepEqual(openCall!.params, { inGame: true });
+
+        clickItemNode(root, '1-1#0');
+        assert.equal(labelText(root, 'OrderLabel'), '当前订单：长裤 0/1  |  交通玩具 0/1');
+        assert.deepEqual(boardItemNames(root), ['1-1#0', '2-1#1', '3-1#2', '4-1#3']);
+
+        layer.setPaused(false);
+        clickItemNode(root, '3-1#2');
+        assert.equal(labelText(root, 'StatusLabel'), '已暂存：毛绒玩偶（1/5）');
+    } finally {
+        stub.restore();
+    }
+});
+
+test('reviveFromFail：暂存篮物品全部退回棋盘、状态恢复并更新界面与提示', async () => {
+    installDefaultBundleLoader({ customLevels: { 90: failLevelConfig() }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        for (let i = 0; i < 6; i++) {
+            clickItemNode(root, `3-1#${i}`);
+        }
+        assert.equal((layer as any)._model.status, 'fail');
+
+        assert.equal(layer.reviveFromFail(), true);
+        assert.equal((layer as any)._model.status, 'playing');
+        assert.equal((layer as any)._model.isSettled, false);
+        assert.equal((layer as any)._model.reviveCount, 1);
+        assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/5');
+        assert.deepEqual(slotTexts(root), ['空', '空', '空', '空', '空']);
+        assert.equal(labelText(root, 'StatusLabel'), '已复活，暂存篮物品已退回场景');
+        await waitFor(() => boardItemNames(root).length === 6, '退回物品未重建到棋盘');
+        assert.deepEqual(boardItemNames(root), ['1-1#6', '3-1#0', '3-1#1', '3-1#2', '3-1#3', '3-1#4']);
+
+        // 恢复后的物品仍可再次点击进入暂存篮
+        clickItemNode(root, '3-1#0');
+        assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/5');
+        assert.equal(labelText(root, 'StatusLabel'), '已暂存：毛绒玩偶（1/5）');
+    } finally {
+        stub.restore();
+    }
+});
+
+test('clearBasketToBoard：返回全部暂存篮物品并刷新界面，空篮时返回 false', async () => {
+    const level = {
+        bgPosX: 0,
+        bg: '1',
+        levelName: '清篮测试',
+        order: [{ type: 1, count: 1 }],
+        content: [
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+        ],
+    };
+    installDefaultBundleLoader({ customLevels: { 90: level }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        assert.equal(layer.clearBasketToBoard(), false);
+
+        clickItemNode(root, '3-1#0');
+        clickItemNode(root, '3-1#1');
+        assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：2/5');
+
+        assert.equal(layer.clearBasketToBoard(), true);
+        assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/5');
+        assert.equal(labelText(root, 'StatusLabel'), '暂存篮已清空，物品已退回场景');
+        await waitFor(() => boardItemNames(root).length === 4, '清篮退回物品未重建');
+        assert.deepEqual(boardItemNames(root), ['3-1#2', '3-1#3', '3-1#0', '3-1#1']);
+    } finally {
+        stub.restore();
+    }
+});
+
+test('LEVEL_RESTART 事件触发重新进入当前关卡，棋盘/订单/时间/暂存篮全部重置', async () => {
+    const level = {
+        bgPosX: 0,
+        bg: '1',
+        levelName: '重开测试',
+        order: [{ type: 1, count: 1 }],
+        content: [
+            { id: '1-1', x: 0, y: 0 },
+            { id: '3-1', x: 0, y: 0 },
+        ],
+    };
+    installDefaultBundleLoader({ customLevels: { 90: level }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        (layer as any).update(30);
+        clickItemNode(root, '3-1#1');
+        assert.equal(labelText(root, 'TimeLabel'), '00:30');
+        assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/5');
+
+        EventManager.instance.emit(GameEvent.LEVEL_RESTART);
+        await waitFor(
+            () =>
+                boardItemNames(root).length === 2 &&
+                labelText(root, 'BasketTitleLabel') === '暂存篮：0/5' &&
+                labelText(root, 'TimeLabel') === '00:00' &&
+                labelText(root, 'StatusLabel') === '',
+            'LEVEL_RESTART 未重置关卡'
+        );
+        assert.deepEqual(boardItemNames(root), ['1-1#0', '3-1#1']);
+    } finally {
+        stub.restore();
+    }
+});
+
+test('update(dt) 推进计时并刷新 TimeLabel，暂停/结算后不再增加；公开查询方法返回模型数据', async () => {
+    const level = {
+        bgPosX: 0,
+        bg: '1',
+        levelName: '计时测试',
+        order: [{ type: 1, count: 1 }],
+        content: [
+            { id: '1-1', x: 0, y: 0 },
+            { id: '2-1', x: 0, y: 0 },
+        ],
+    };
+    installDefaultBundleLoader({ customLevels: { 90: level }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        assert.equal(layer.getCurrentLevel(), 90);
+        assert.deepEqual(layer.getStarTimes(), { threeStarTime: 90, twoStarTime: 150 });
+
+        (layer as any).update(65.2);
+        assert.equal(labelText(root, 'TimeLabel'), '01:05');
+        (layer as any).update(-5);
+        assert.equal(labelText(root, 'TimeLabel'), '01:05');
+        (layer as any).update(10);
+        assert.equal(labelText(root, 'TimeLabel'), '01:15');
+
+        layer.setPaused(true);
+        (layer as any).update(10);
+        assert.equal(labelText(root, 'TimeLabel'), '01:15');
+        layer.setPaused(false);
+        (layer as any).update(1);
+        assert.equal(labelText(root, 'TimeLabel'), '01:16');
+
+        clickItemNode(root, '1-1#0');
+        assert.equal(labelText(root, 'StatusLabel'), '通关成功！');
+        (layer as any).update(10);
+        assert.equal(labelText(root, 'TimeLabel'), '01:16');
+
+        await layer.restartLevel();
+        assert.equal(labelText(root, 'TimeLabel'), '00:00');
+        assert.equal(labelText(root, 'OrderLabel'), '当前订单：长裤 0/1');
+    } finally {
+        stub.restore();
+    }
+});
+
+test('点击与结算音效：暂存 itemFallBox、完成订单 clickRight1/clickRight1_end、通关 congratulations', async () => {
+    const level = {
+        bgPosX: 0,
+        bg: '1',
+        levelName: '音效测试',
+        order: [{ type: 1, count: 1 }],
+        content: [
+            { id: '1-1', x: 0, y: 0 },
+            { id: '2-1', x: 0, y: 0 },
+        ],
+    };
+    installDefaultBundleLoader({ customLevels: { 90: level }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        AudioManager.instance.init(root);
+        clickItemNode(root, '2-1#1');
+        await waitFor(
+            () => ((AudioManager.instance as any)._effectSource as any).oneShotCalls.length >= 1,
+            '暂存音效未播放'
+        );
+        clickItemNode(root, '1-1#0');
+        await waitFor(
+            () => ((AudioManager.instance as any)._effectSource as any).oneShotCalls.length >= 4,
+            '结算音效未播放'
+        );
+        const names = ((AudioManager.instance as any)._effectSource as any).oneShotCalls.map(
+            (call) => call.clip.name
+        );
+        assert.deepEqual(names, [
+            'sound/itemFallBox',
+            'sound/clickRight1',
+            'sound/clickRight1_end',
+            'sound/congratulations',
+        ]);
+        assert.ok(
+            bundleCalls().some(
+                (call) => call.bundle === 'assets_level' && call.path === 'sound/clickRight1' && call.type === AudioClip
+            )
+        );
+    } finally {
+        stub.restore();
+    }
+});
+
+test('失败音效：篮满判负播放 sound/clickError', async () => {
+    installDefaultBundleLoader({ customLevels: { 90: failLevelConfig() }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root } = await bootLayer({ level: 90 });
+        AudioManager.instance.init(root);
+        for (let i = 0; i < 6; i++) {
+            clickItemNode(root, `3-1#${i}`);
+            if (i === 5) {
+                await waitFor(
+                    () =>
+                        ((AudioManager.instance as any)._effectSource as any).oneShotCalls.some(
+                            (call: any) => call.clip.name === 'sound/clickError'
+                        ),
+                    '失败音效未播放'
+                );
+            } else if (i === 0) {
+                await waitFor(
+                    () => ((AudioManager.instance as any)._effectSource as any).oneShotCalls.length >= 1,
+                    '暂存音效未播放'
+                );
+            }
+        }
+        const names = ((AudioManager.instance as any)._effectSource as any).oneShotCalls.map(
+            (call) => call.clip.name
+        );
+        assert.equal(names[names.length - 1], 'sound/clickError');
+    } finally {
+        stub.restore();
     }
 });

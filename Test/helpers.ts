@@ -2,7 +2,19 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { JsonAsset, Label, Node, Prefab, SpriteFrame } from 'cc';
+import {
+    AudioClip,
+    Button,
+    JsonAsset,
+    Label,
+    Node,
+    Prefab,
+    ProgressBar,
+    Slider,
+    Sprite,
+    SpriteFrame,
+    UITransform,
+} from 'cc';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -24,6 +36,63 @@ export function getMock(): any {
 
 export function resetMock(): void {
     getMock().reset();
+}
+
+/** 清空本地存储替身（sys.localStorage） */
+export function clearStorage(): void {
+    getMock().clearStorage();
+}
+
+export interface NodeBuildSpec {
+    active?: boolean;
+    size?: number | { width: number; height: number };
+    label?: string | Record<string, any>;
+    sprite?: boolean | Record<string, any>;
+    button?: boolean | Record<string, any>;
+    slider?: boolean | Record<string, any>;
+    progressBar?: boolean | Record<string, any>;
+    children?: Record<string, NodeBuildSpec>;
+}
+
+/**
+ * 按配置批量构造节点树，可给节点挂 Label/Sprite/Button/Slider 等组件。
+ * 例：makeNodeTree('Root', { children: { btnStart: { button: true }, title: { label: 'hi' } } })
+ */
+export function makeNodeTree(name: string, spec: NodeBuildSpec = {}): Node {
+    const root = new Node(name);
+    if (spec.active !== undefined) root.active = spec.active;
+    if (spec.size !== undefined) {
+        const tf = root.addComponent(UITransform as any) as any;
+        if (typeof spec.size === 'number') tf.setContentSize(spec.size, spec.size);
+        else tf.setContentSize(spec.size.width, spec.size.height);
+    }
+    if (spec.label !== undefined) {
+        const label = root.addComponent(Label as any) as any;
+        if (typeof spec.label === 'string') label.string = spec.label;
+        else Object.assign(label, spec.label);
+    }
+    if (spec.sprite !== undefined) {
+        const sprite = root.addComponent(Sprite as any) as any;
+        if (typeof spec.sprite !== 'boolean') Object.assign(sprite, spec.sprite);
+    }
+    if (spec.button !== undefined) {
+        const button = root.addComponent(Button as any) as any;
+        if (typeof spec.button !== 'boolean') Object.assign(button, spec.button);
+    }
+    if (spec.slider !== undefined) {
+        const slider = root.addComponent(Slider as any) as any;
+        if (typeof spec.slider !== 'boolean') Object.assign(slider, spec.slider);
+    }
+    if (spec.progressBar !== undefined) {
+        const bar = root.addComponent(ProgressBar as any) as any;
+        if (typeof spec.progressBar !== 'boolean') Object.assign(bar, spec.progressBar);
+    }
+    if (spec.children) {
+        for (const [childName, childSpec] of Object.entries(spec.children)) {
+            root.addChild(makeNodeTree(childName, childSpec || {}));
+        }
+    }
+    return root;
 }
 
 /** 读取 assets/config/json 下的配置 JSON（relPath 如 'levelconfig.json' 或 'level/level_1.json'） */
@@ -119,6 +188,8 @@ export interface DefaultLoaderOptions {
     prefabFactory?: (assetId: string) => any;
     /** 请求延迟（毫秒），用于模拟异步竞态 */
     delay?: (bundle: string, path: string, type: any) => number;
+    /** 相册图片 SpriteFrame 尺寸（默认 300x200） */
+    albumSizes?: Record<string, { width: number; height: number }>;
     /** 按 `bundle:path` 精确覆写返回的资源（PreFab / SpriteFrame / JsonAsset / Error） */
     overrides?: Record<string, any>;
 }
@@ -189,6 +260,16 @@ export function installDefaultBundleLoader(options: DefaultLoaderOptions = {}): 
             return;
         }
 
+        // ---------------- 音频 AudioClip ----------------
+        if (type === AudioClip) {
+            if (reqPath.startsWith('sound/')) {
+                finish(null, new (AudioClip as any)(reqPath));
+                return;
+            }
+            finish(new Error(`mock 找不到音频 ${bundle}:${reqPath}`), null);
+            return;
+        }
+
         // ---------------- 背景 SpriteFrame ----------------
         if (type === SpriteFrame) {
             const bgLevelMatch = /^texture\/gamebg\/([^/]+)\/spriteFrame$/.exec(reqPath);
@@ -226,6 +307,13 @@ export function installDefaultBundleLoader(options: DefaultLoaderOptions = {}): 
 
             if (bundle === 'assets_bundle' && reqPath.startsWith('texture/main/')) {
                 finish(null, makeSpriteFrame({ width: 180, height: 76 }));
+                return;
+            }
+
+            const albumMatch = /^texture\/album\/([^/]+)\/spriteFrame$/.exec(reqPath);
+            if (albumMatch && (bundle === 'assets_level' || bundle === 'assets_bundle')) {
+                const size = (options.albumSizes && options.albumSizes[albumMatch[1]]) || { width: 300, height: 200 };
+                finish(null, makeSpriteFrame(size));
                 return;
             }
 

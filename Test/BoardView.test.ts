@@ -429,3 +429,118 @@ test('并发保护：连续两次 buildBoard，第一次加载未完成即发起
     assert.ok(Math.abs(stage.scale.x - expectedScale) < 1e-9);
     assert.ok(bgRequests().some((call) => call.bundle === 'assets_level' && call.path === 'texture/gamebg/2/spriteFrame'));
 });
+
+// ===================== 第五阶段：restoreItems =====================
+
+test('restoreItems：按原配置坐标/缩放/角度重建节点并追加置顶、绑定点击、调用 Part3Item.init', async () => {
+    installDefaultBundleLoader({
+        prefabForMissing: true,
+        prefabFactory: (assetId: string) => makeItemPrefab(assetId, { componentFactories: [Part3Item] }),
+    });
+    const { boardNode, view } = createBoard();
+    const clicked: string[] = [];
+    view.onItemClick = (instanceId) => clicked.push(instanceId);
+
+    await view.buildBoard(
+        makeLevel({
+            content: [
+                { instanceId: '103-2#0', type: '103', assetId: '103-2', x: 10, y: 20, scaleX: 2, scaleY: 0.5, angle: 30 },
+                { instanceId: '422-1#1', type: '422', assetId: '422-1', x: -5, y: 6, scaleX: 1, scaleY: 1, angle: 0 },
+            ],
+        })
+    );
+    const items = getItems(boardNode);
+    assert.deepEqual(
+        items.children.map((node) => node.name),
+        ['103-2#0', '422-1#1']
+    );
+
+    assert.equal(view.removeItem('103-2#0'), true);
+    await view.restoreItems([{ instanceId: '103-2#0', type: '103', assetId: '103-2' }]);
+
+    assert.deepEqual(
+        items.children.map((node) => node.name),
+        ['422-1#1', '103-2#0']
+    );
+    const restored = items.getChildByName('103-2#0')!;
+    assert.ok(restored);
+    assert.equal(restored.getSiblingIndex(), 1);
+    assert.equal(restored.position.x, 10);
+    assert.equal(restored.position.y, 20);
+    assert.equal(restored.scale.x, 2);
+    assert.equal(restored.scale.y, 0.5);
+    assert.equal(restored.angle, 30);
+    const part3 = restored.getComponent(Part3Item) as Part3Item;
+    assert.ok(part3);
+    assert.equal(part3.itemData?.instanceId, '103-2#0');
+    assert.equal(part3.itemData?.assetId, '103-2');
+
+    restored.emit(Node.EventType.TOUCH_END);
+    items.getChildByName('422-1#1')!.emit(Node.EventType.TOUCH_END);
+    assert.deepEqual(clicked, ['103-2#0', '422-1#1']);
+});
+
+test('restoreItems：未知 instanceId 与已存在节点跳过并告警；空列表不加载资源', async () => {
+    installDefaultBundleLoader();
+    const { boardNode, view } = createBoard();
+    await view.buildBoard(
+        makeLevel({
+            content: [{ instanceId: '103-2#0', type: '103', assetId: '103-2', x: 0, y: 0 }],
+        })
+    );
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: any[]) => warnings.push(args.join(' '));
+    try {
+        const beforeCalls = bundleCalls().length;
+        await view.restoreItems([]);
+        assert.equal(bundleCalls().length, beforeCalls);
+
+        await view.restoreItems([
+            { instanceId: 'ghost#1', type: '1', assetId: '1-1' },
+            { instanceId: '103-2#0', type: '103', assetId: '103-2' },
+        ]);
+        assert.ok(warnings.some((line) => line.includes('找不到原始配置') && line.includes('ghost#1')));
+        assert.ok(warnings.some((line) => line.includes('物品节点已存在') && line.includes('103-2#0')));
+        assert.deepEqual(
+            getItems(boardNode).children.map((node) => node.name),
+            ['103-2#0']
+        );
+    } finally {
+        console.warn = originalWarn;
+    }
+});
+
+test('restoreItems：异步加载期间再次 buildBoard 时旧恢复结果被丢弃', async () => {
+    let delayRestore = false;
+    installDefaultBundleLoader({
+        delay: (_bundle: string, path: string) => (delayRestore && path === 'prefab/type/103-2' ? 80 : 0),
+    });
+    const { boardNode, view } = createBoard();
+    await view.buildBoard(
+        makeLevel({
+            bg: '1',
+            content: [
+                { instanceId: '103-2#0', type: '103', assetId: '103-2', x: 0, y: 0 },
+                { instanceId: '422-1#1', type: '422', assetId: '422-1', x: 1, y: 1 },
+            ],
+        })
+    );
+    assert.equal(view.removeItem('103-2#0'), true);
+    delayRestore = true;
+
+    const restorePromise = view.restoreItems([{ instanceId: '103-2#0', type: '103', assetId: '103-2' }]);
+    const rebuildPromise = view.buildBoard(
+        makeLevel({
+            bg: '2',
+            content: [{ instanceId: '422-1#9', type: '422', assetId: '422-1', x: 2, y: 3 }],
+        })
+    );
+    await Promise.all([restorePromise, rebuildPromise]);
+
+    assert.deepEqual(
+        getItems(boardNode).children.map((node) => node.name),
+        ['422-1#9']
+    );
+});

@@ -17,6 +17,7 @@ export class Component {
         this.node = null;
         this._destroyed = false;
         this._timerRecords = [];
+        this._scheduleRecords = [];
     }
     get isValid() {
         return !this._destroyed;
@@ -39,8 +40,14 @@ export class Component {
         this._timerRecords.push(record);
         return record.id;
     }
-    schedule(_callback, _interval) {
-        return 0;
+    schedule(callback, interval = 0, repeat = Infinity, delay = 0) {
+        const record = { callback, interval, repeat, delay };
+        this._scheduleRecords = this._scheduleRecords.filter((item) => item.callback !== callback);
+        this._scheduleRecords.push(record);
+        return record;
+    }
+    isScheduled(callback) {
+        return this._scheduleRecords.some((record) => record.callback === callback);
     }
     unschedule(callback) {
         this._timerRecords = this._timerRecords.filter((record) => {
@@ -51,6 +58,7 @@ export class Component {
             }
             return true;
         });
+        this._scheduleRecords = this._scheduleRecords.filter((record) => record.callback !== callback);
     }
     unscheduleAllCallbacks() {
         for (const record of this._timerRecords) {
@@ -58,6 +66,7 @@ export class Component {
             activeTimers.delete(record.id);
         }
         this._timerRecords = [];
+        this._scheduleRecords = [];
     }
     getComponent(ctor) {
         return this.node ? this.node.getComponent(ctor) : null;
@@ -160,10 +169,58 @@ export class Sprite extends Component {
         this.color = null;
         this.sizeMode = 0;
         this.type = 0;
+        this.fillRange = 1;
     }
 }
 Sprite.Type = { SIMPLE: 0, SLICED: 1, TILED: 2, FILLED: 3 };
 Sprite.SizeMode = { CUSTOM: 0, TRIMMED: 1, RAW: 2 };
+
+export class AudioClip {
+    constructor(name = '') {
+        this.name = name;
+    }
+}
+
+export class AudioSource extends Component {
+    constructor() {
+        super();
+        this.clip = null;
+        this.volume = 1;
+        this.playing = false;
+        this.loop = false;
+        this.playOnAwake = true;
+        this.oneShotCalls = [];
+    }
+    play() {
+        this.playing = true;
+    }
+    stop() {
+        this.playing = false;
+    }
+    playOneShot(clip, volume = 1) {
+        this.oneShotCalls.push({ clip, volume });
+    }
+}
+
+export class BlockInputEvents extends Component {}
+
+export class Slider extends Component {
+    constructor() {
+        super();
+        this.progress = 0;
+    }
+}
+
+export class ScrollView extends Component {
+    constructor() {
+        super();
+        this.vertical = false;
+        this.horizontal = false;
+        this.inertia = true;
+        this.elastic = true;
+        this.content = null;
+    }
+}
 
 export class ProgressBar extends Component {
     constructor() {
@@ -283,8 +340,12 @@ export class SpriteFrame {
 }
 
 export class EventTouch {
-    constructor() {
+    constructor(x = 0, y = 0) {
         this.type = 'touch-end';
+        this._location = { x, y };
+    }
+    getUILocation() {
+        return { x: this._location.x, y: this._location.y };
     }
 }
 
@@ -331,6 +392,20 @@ export class Node {
         }
         child.parent = this;
         this.children.push(child);
+    }
+    insertChild(a, b) {
+        let child = a;
+        let index = b;
+        if (typeof a === 'number') {
+            index = a;
+            child = b;
+        }
+        if (child.parent) {
+            child.parent.removeChild(child);
+        }
+        child.parent = this;
+        const target = Math.max(0, Math.min(Number(index) || 0, this.children.length));
+        this.children.splice(target, 0, child);
     }
     removeChild(child) {
         const index = this.children.indexOf(child);
@@ -485,6 +560,7 @@ function cloneNode(source) {
         copied.node = node;
         copied._destroyed = false;
         copied._timerRecords = [];
+        copied._scheduleRecords = [];
         node.components.push(copied);
     }
     for (const child of source.children) {
@@ -616,16 +692,43 @@ export const _decorator = {
     property: () => () => {},
 };
 
+const storageMap = new Map();
+
+export const sys = {
+    localStorage: {
+        getItem(key) {
+            return storageMap.has(key) ? storageMap.get(key) : null;
+        },
+        setItem(key, value) {
+            storageMap.set(key, String(value));
+        },
+        removeItem(key) {
+            storageMap.delete(key);
+        },
+        clear() {
+            storageMap.clear();
+        },
+    },
+};
+
 // 供测试通过 globalThis.__CC_MOCK__ 控制替身状态
 export const __mock = {
     state: loaderState,
     screen,
     view,
+    sys,
+    storageMap,
     setLoadHandler(handler) {
         loaderState.handler = handler;
     },
     setBundleHandler(handler) {
         loaderState.bundleHandler = handler;
+    },
+    resetStorage() {
+        storageMap.clear();
+    },
+    clearStorage() {
+        storageMap.clear();
     },
     reset() {
         loaderState.handler = null;
@@ -637,6 +740,7 @@ export const __mock = {
         view.designResolution = null;
         view._listeners = [];
         screen.windowSize = { width: 720, height: 1560 };
+        storageMap.clear();
         for (const id of Array.from(activeTimers)) {
             clearTimeout(id);
         }

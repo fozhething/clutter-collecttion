@@ -1,6 +1,8 @@
 import { _decorator, Button, Label, Node } from 'cc';
+import { AudioManager } from '../core/AudioManager';
 import { EventManager, GameEvent } from '../core/EventManager';
 import { UserData } from '../core/UserData';
+import { PlatformManager } from '../platform/PlatformManager';
 import { BaseComp } from '../ui/BaseComp';
 import { UIID } from '../ui/GameUIConfig';
 import { LayerManager } from '../ui/LayerManager';
@@ -69,13 +71,17 @@ export class HomeLayer extends BaseComp {
         }
 
         this.refreshUI();
+        this.schedule(this.refreshUI, 1);
         EventManager.instance.on(GameEvent.ENERGY_CHANGED, this.refreshUI, this);
         EventManager.instance.on(GameEvent.LEVEL_PROGRESS_CHANGED, this.refreshUI, this);
         EventManager.instance.on(GameEvent.ALBUM_PHOTO_UNLOCKED, this.refreshUI, this);
+        PlatformManager.instance.showBannerAd();
     }
 
     public override onRemoved(): void {
         super.onRemoved();
+        this.unschedule(this.refreshUI);
+        PlatformManager.instance.hideBannerAd();
     }
 
     private bindClick(path: string, handler: () => void): void {
@@ -96,7 +102,16 @@ export class HomeLayer extends BaseComp {
             this._energyLabel.string = `${ud.data.energy}`;
         }
         if (this._energyTimeLabel) {
-            this._energyTimeLabel.string = ud.data.energy >= ud.data.maxEnergy ? '已满' : '';
+            if (ud.data.energy >= ud.data.maxEnergy) {
+                this._energyTimeLabel.string = '已满';
+            } else {
+                const now = Math.floor(Date.now() / 1000);
+                const elapsed = Math.max(0, now - ud.data.lastEnergyRecoverTime);
+                const remain = Math.max(0, UserData.ENERGY_RECOVER_SECONDS - (elapsed % UserData.ENERGY_RECOVER_SECONDS));
+                const m = String(Math.floor(remain / 60)).padStart(2, '0');
+                const s = String(remain % 60).padStart(2, '0');
+                this._energyTimeLabel.string = `${m}:${s}`;
+            }
         }
         if (this._levelLabel) {
             this._levelLabel.string = `第 ${ud.data.currentLevel} 关`;
@@ -107,36 +122,48 @@ export class HomeLayer extends BaseComp {
     }
 
     public async onClickStartGame(): Promise<void> {
+        void AudioManager.instance.playEffect('sound/clickButton');
+        if (!UserData.instance.consumeEnergy(1)) {
+            void LayerManager.instance.open(UIID.AddEnergyPopup);
+            return;
+        }
         const level = UserData.instance.data.currentLevel;
         await LayerManager.instance.open(UIID.GameLayer, { level });
         LayerManager.instance.close(UIID.HomeLayer);
     }
 
     public onClickLevelSelect(): void {
+        void AudioManager.instance.playEffect('sound/clickButton');
         void LayerManager.instance.open(UIID.LevelLayer);
     }
 
     public onClickAlbum(): void {
-        void LayerManager.instance.toast('暂未开放');
+        void AudioManager.instance.playEffect('sound/clickButton');
+        void LayerManager.instance.open(UIID.AlbumLayer);
     }
 
     public onClickRank(): void {
-        void LayerManager.instance.toast('暂未开放');
+        void AudioManager.instance.playEffect('sound/clickButton');
+        void LayerManager.instance.open(UIID.RankPopup);
     }
 
     public onClickSettings(): void {
-        void LayerManager.instance.toast('暂未开放');
+        void AudioManager.instance.playEffect('sound/clickButton');
+        void LayerManager.instance.open(UIID.SetPopup, { inGame: false });
     }
 
     public onClickAddEnergy(): void {
-        void LayerManager.instance.toast('暂未开放');
+        void AudioManager.instance.playEffect('sound/clickButton');
+        void LayerManager.instance.open(UIID.AddEnergyPopup);
     }
 
     public onClickSidebar(): void {
+        void AudioManager.instance.playEffect('sound/clickButton');
         void LayerManager.instance.toast('暂未开放');
     }
 
     public onClickShare(): void {
-        void LayerManager.instance.toast('暂未开放');
+        void AudioManager.instance.playEffect('sound/clickButton');
+        void PlatformManager.instance.shareAppMessage();
     }
 }

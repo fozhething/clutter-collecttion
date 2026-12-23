@@ -602,3 +602,207 @@ test('使用 ConfigLoader.loadLevel(1) 归一化结果初始化模型：5 条订
     assert.equal(model.basketCapacity, 5);
     assert.equal(model.activeOrderSlots, 2);
 });
+
+// ===================== 第五阶段：计时、星级、暂停、结算与复活 =====================
+
+test('initLevel 初始化计时/暂停/结算/复活计数与星级阈值（按物品数计算并受下限约束）', async () => {
+    const model = new GameModel();
+    model.elapsedSeconds = 99;
+    model.isPaused = true;
+    model.isSettled = true;
+    model.reviveCount = 4;
+    model.initLevel(makeLevel());
+    assert.equal(model.elapsedSeconds, 0);
+    assert.equal(model.isPaused, false);
+    assert.equal(model.isSettled, false);
+    assert.equal(model.reviveCount, 0);
+    // 4 件物品：8.8→9 与 14 均被下限抬高
+    assert.equal(model.threeStarTime, 90);
+    assert.equal(model.twoStarTime, 150);
+
+    // 真实第 1 关 25 件：55 与 87.5 同样被下限约束
+    resetMock();
+    installDefaultBundleLoader();
+    const config = await ConfigLoader.loadLevel(1);
+    model.initLevel(config);
+    assert.equal(model.boardItems.length, 25);
+    assert.equal(model.threeStarTime, 90);
+    assert.equal(model.twoStarTime, 150);
+
+    // 100 件物品：220 / 350
+    const many = makeLevel({
+        content: Array.from({ length: 100 }, (_v, i) => ({
+            instanceId: `1-${i}#${i}`,
+            type: '1',
+            assetId: '1-1',
+            x: 0,
+            y: 0,
+        })),
+    });
+    model.initLevel(many);
+    assert.equal(model.threeStarTime, 220);
+    assert.equal(model.twoStarTime, 350);
+});
+
+test('tick：仅在进行中、未暂停、未结算且 dt>0 时累加计时', () => {
+    const model = new GameModel();
+    model.initLevel(makeClosureConfig());
+
+    model.tick(1.5);
+    model.tick(2);
+    assert.equal(model.elapsedSeconds, 3.5);
+    model.tick(0);
+    model.tick(-5);
+    assert.equal(model.elapsedSeconds, 3.5);
+
+    model.isPaused = true;
+    model.tick(10);
+    assert.equal(model.elapsedSeconds, 3.5);
+    model.isPaused = false;
+    model.tick(1);
+    assert.equal(model.elapsedSeconds, 4.5);
+
+    model.isSettled = true;
+    model.tick(10);
+    assert.equal(model.elapsedSeconds, 4.5);
+    model.isSettled = false;
+    model.status = 'fail';
+    model.tick(10);
+    assert.equal(model.elapsedSeconds, 4.5);
+});
+
+test('calculateStars：等于阈值时分别为 3 星 / 2 星，超过二星阈值为 1 星', () => {
+    const model = new GameModel();
+    model.initLevel(makeClosureConfig());
+    model.threeStarTime = 90;
+    model.twoStarTime = 150;
+
+    model.elapsedSeconds = 0;
+    assert.equal(model.calculateStars(), 3);
+    model.elapsedSeconds = 90;
+    assert.equal(model.calculateStars(), 3);
+    model.elapsedSeconds = 90.01;
+    assert.equal(model.calculateStars(), 2);
+    model.elapsedSeconds = 150;
+    assert.equal(model.calculateStars(), 2);
+    model.elapsedSeconds = 150.01;
+    assert.equal(model.calculateStars(), 1);
+});
+
+test('clickItem 在暂停或已结算时返回无效结果且不改变数据', () => {
+    const model = new GameModel();
+    model.initLevel(makeClosureConfig());
+    model.isPaused = true;
+    const paused = model.clickItem('1-1#0');
+    assert.equal(paused.item, null);
+    assert.equal(model.boardItems.length, 3);
+    assert.equal(model.status, 'playing');
+
+    model.isPaused = false;
+    model.isSettled = true;
+    const settled = model.clickItem('1-1#0');
+    assert.equal(settled.item, null);
+    assert.equal(settled.status, 'playing');
+    assert.equal(model.boardItems.length, 3);
+});
+
+test('通关时 isSettled 为 true；失败时 status=fail 且 isSettled 为 true', () => {
+    const winModel = new GameModel();
+    winModel.initLevel(makeClosureConfig({ orders: [{ type: '1', count: 1 }], content: [{ instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0 }] }));
+    const winResult = winModel.clickItem('1-1#0');
+    assert.equal(winResult.status, 'win');
+    assert.equal(winModel.status, 'win');
+    assert.equal(winModel.isSettled, true);
+
+    const failModel = new GameModel();
+    failModel.initLevel(makeClosureConfig());
+    failModel.clickItem('3-1#2');
+    const failResult = failModel.clickItem('2-1#1');
+    assert.equal(failResult.status, 'fail');
+    assert.equal(failModel.status, 'fail');
+    assert.equal(failModel.isSettled, true);
+});
+
+test('revive：仅失败状态生效，清除暂存篮、追加退回场景物品并恢复进行中', () => {
+    const model = new GameModel();
+    model.initLevel(
+        makeClosureConfig({
+            basketCapacity: 1,
+            orders: [
+                { type: '1', count: 1 },
+                { type: '2', count: 1 },
+            ],
+            content: [
+                { instanceId: '1-1#0', type: '1', assetId: '1-1', x: 0, y: 0 },
+                { instanceId: '3-1#1', type: '3', assetId: '3-1', x: 10, y: 20 },
+                { instanceId: '2-1#2', type: '2', assetId: '2-1', x: 30, y: 40 },
+            ],
+        })
+    );
+
+    // 非 fail 状态调用返回空数组且不改状态
+    assert.deepEqual(model.revive(), []);
+    assert.equal(model.status, 'playing');
+    assert.equal(model.reviveCount, 0);
+
+    assert.equal(model.clickItem('3-1#1').target, 'basket');
+    assert.equal(model.clickItem('2-1#2').status, 'fail');
+    assert.equal(model.status, 'fail');
+    assert.equal(model.isSettled, true);
+    assert.deepEqual(
+        model.boardItems.map((item) => item.instanceId),
+        ['1-1#0']
+    );
+
+    const returned = model.revive();
+    assert.deepEqual(returned, [{ instanceId: '3-1#1', type: '3', assetId: '3-1' }]);
+    assert.equal(model.status, 'playing');
+    assert.equal(model.isSettled, false);
+    assert.equal(model.reviveCount, 1);
+    assert.deepEqual(model.basketItems, []);
+    assert.deepEqual(
+        model.boardItems.map((item) => item.instanceId),
+        ['1-1#0', '3-1#1']
+    );
+
+    // 退回物品回到棋盘后可再次点击进入暂存篮
+    const again = model.clickItem('3-1#1');
+    assert.equal(again.target, 'basket');
+    assert.equal(again.status, 'playing');
+    assert.deepEqual(model.basketItems, [{ instanceId: '3-1#1', type: '3', assetId: '3-1' }]);
+});
+
+test('clearBasketToBoard：进行中清空暂存篮并退回棋盘，空槽恢复且状态不变；非进行中返回空', () => {
+    const model = new GameModel();
+    model.initLevel(makeClosureConfig({ basketCapacity: 2 }));
+
+    assert.deepEqual(model.clearBasketToBoard(), []);
+    assert.equal(model.getEmptyBasketSlotCount(), 2);
+
+    model.clickItem('3-1#2');
+    model.clickItem('2-1#1');
+    assert.equal(model.getEmptyBasketSlotCount(), 0);
+    assert.deepEqual(
+        model.basketItems.map((item) => item.instanceId),
+        ['3-1#2', '2-1#1']
+    );
+
+    const returned = model.clearBasketToBoard();
+    assert.deepEqual(
+        returned.map((item) => item.instanceId),
+        ['3-1#2', '2-1#1']
+    );
+    assert.deepEqual(model.basketItems, []);
+    assert.equal(model.getEmptyBasketSlotCount(), 2);
+    assert.equal(model.status, 'playing');
+    assert.equal(model.isSettled, false);
+    assert.deepEqual(
+        model.boardItems.map((item) => item.instanceId),
+        ['1-1#0', '3-1#2', '2-1#1']
+    );
+
+    model.status = 'win';
+    assert.deepEqual(model.clearBasketToBoard(), []);
+    model.status = 'fail';
+    assert.deepEqual(model.clearBasketToBoard(), []);
+});

@@ -61,6 +61,14 @@ export class GameModel {
     /** 棋盘剩余物品（每次进关从配置 content 拷贝，不共享引用） */
     public boardItems: BoardItemState[] = [];
 
+    /** 计时与星级阈值（纯规则数据，不依赖 cc） */
+    public elapsedSeconds = 0;
+    public threeStarTime = 90;
+    public twoStarTime = 150;
+    public isPaused = false;
+    public isSettled = false;
+    public reviveCount = 0;
+
     /**
      * 根据关卡配置初始化本局数据。
      * 每次进关都会重新创建所有可变对象，保证不叠加、不残留上一关数据。
@@ -90,7 +98,64 @@ export class GameModel {
             assetId: item.assetId,
         }));
 
+        this.elapsedSeconds = 0;
+        this.isPaused = false;
+        this.isSettled = false;
+        this.reviveCount = 0;
+        const n = this.boardItems.length;
+        this.threeStarTime = Math.max(90, Math.round(n * 2.2));
+        this.twoStarTime = Math.max(150, Math.round(n * 3.5));
+
         this.status = 'playing';
+    }
+
+    /** 每帧推进计时：仅在进行中、未暂停、未结算且 dt 为正数时累加 */
+    public tick(dt: number): void {
+        if (this.status !== 'playing' || this.isPaused || this.isSettled) return;
+        if (dt <= 0) return;
+        this.elapsedSeconds += dt;
+    }
+
+    /** 按当前用时计算星级：<= 三星阈值 3 星，<= 二星阈值 2 星，否则 1 星 */
+    public calculateStars(): number {
+        if (this.elapsedSeconds <= this.threeStarTime) return 3;
+        if (this.elapsedSeconds <= this.twoStarTime) return 2;
+        return 1;
+    }
+
+    /**
+     * 失败后复活：把暂存篮物品退回场景并恢复进行中状态。
+     * 仅 status === 'fail' 时生效，否则返回空数组且不改状态。
+     */
+    public revive(): BasketItemState[] {
+        if (this.status !== 'fail') return [];
+        this.status = 'playing';
+        this.isSettled = false;
+        this.reviveCount += 1;
+        return this._returnBasketToBoard();
+    }
+
+    /**
+     * 清空暂存篮并把物品退回场景（不清除暂停/结算状态）。
+     * 仅 status === 'playing' 时生效。
+     */
+    public clearBasketToBoard(): BasketItemState[] {
+        if (this.status !== 'playing') return [];
+        return this._returnBasketToBoard();
+    }
+
+    /** 暂存篮全部退回 boardItems 末尾（视为上层），返回退回的物品 */
+    private _returnBasketToBoard(): BasketItemState[] {
+        const returned = [...this.basketItems];
+        this.basketItems = [];
+        for (const item of returned) {
+            this.boardItems.push({
+                instanceId: item.instanceId,
+                type: item.type,
+                assetId: item.assetId,
+            });
+        }
+        return returned;
     }
 
     /** 激活订单：订单队列中前 N 个（N 至少为 1） */
@@ -117,8 +182,8 @@ export class GameModel {
             status: this.status,
         };
 
-        // 1. 只在进行中响应点击
-        if (this.status !== 'playing') {
+        // 1. 只在进行中、未暂停、未结算时响应点击
+        if (this.status !== 'playing' || this.isPaused || this.isSettled) {
             return result;
         }
 
@@ -146,6 +211,7 @@ export class GameModel {
                 this._completeOrder(matchedOrder, result);
                 if (this.orderQueue.length === 0) {
                     this.status = 'win';
+                    this.isSettled = true;
                 } else {
                     this._autoConsumeBasket(result);
                 }
@@ -162,6 +228,7 @@ export class GameModel {
             // 未命中且暂存篮已满（容量为 0 同样视为已满）
             result.target = 'none';
             this.status = 'fail';
+            this.isSettled = true;
         }
 
         // 5. 同步当前订单与结果状态
@@ -210,6 +277,7 @@ export class GameModel {
                 this._completeOrder(matchedOrder, result);
                 if (this.orderQueue.length === 0) {
                     this.status = 'win';
+                    this.isSettled = true;
                 }
             }
         }

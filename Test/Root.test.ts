@@ -1,16 +1,36 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { Node, ResolutionPolicy } from 'cc';
+import { AudioClip, AudioSource, Node, ResolutionPolicy } from 'cc';
+import { AudioManager } from '../assets/scripts/core/AudioManager';
+import { EventManager, GameEvent } from '../assets/scripts/core/EventManager';
 import { Root } from '../assets/scripts/core/Root';
+import { UserData } from '../assets/scripts/core/UserData';
 import { GameLayer } from '../assets/scripts/layers/GameLayer';
 import { UIID } from '../assets/scripts/ui/GameUIConfig';
 import { LayerManager } from '../assets/scripts/ui/LayerManager';
-import { bundleCalls, bundleLoadCalls, installDefaultBundleLoader, makeCustomPrefab, resetMock } from './helpers';
+import {
+    bundleCalls,
+    bundleLoadCalls,
+    installDefaultBundleLoader,
+    makeCustomPrefab,
+    resetMock,
+    waitFor,
+} from './helpers';
+
+function resetAudio(): any {
+    const am: any = AudioManager.instance;
+    am._musicSource = null;
+    am._effectSource = null;
+    am._clipCache.clear();
+    return am;
+}
 
 beforeEach(() => {
     resetMock();
+    UserData.instance.reset();
     LayerManager.instance.reset();
+    resetAudio();
 });
 
 // 注意：本文件第一条测试要验证 Bundle 预加载顺序，需在其他测试触发 Bundle 缓存前执行
@@ -70,7 +90,7 @@ test('onLoad 按窗口比例设置分辨率策略，onDestroy 取消 canvas-resi
     assert.equal((getView() as any)._listeners.length, 0);
 });
 
-test('start 初始化 LayerManager、注册 GameLayer 工厂并打开 LoadingLayer', async () => {
+test('start 初始化 LayerManager、音频与存档、注册 GameLayer 工厂并打开 LoadingLayer', async () => {
     installDefaultBundleLoader({
         overrides: {
             'resources:prefab/LoadingLayer': makeCustomPrefab('LoadingLayer', () => new Node('LoadingLayer')),
@@ -85,11 +105,25 @@ test('start 初始化 LayerManager、注册 GameLayer 工厂并打开 LoadingLay
         canvas.children.map((child) => child.name),
         ['LayerUI', 'LayerPopUp', 'LayerDialog', 'LayerNotify']
     );
+    assert.equal(canvas.getComponents(AudioSource).length, 2);
     const layerUi = canvas.getChildByName('LayerUI')!;
     assert.ok(layerUi.getChildByName('LoadingLayer'));
     assert.ok(
         bundleCalls().some((call) => call.bundle === 'resources' && call.path === 'prefab/LoadingLayer')
     );
+
+    // SETTING_CHANGED 触发音频同步
+    let syncCalls = 0;
+    const originalSync = AudioManager.instance.syncMusicState.bind(AudioManager.instance);
+    AudioManager.instance.syncMusicState = () => {
+        syncCalls++;
+    };
+    try {
+        EventManager.instance.emit(GameEvent.SETTING_CHANGED, 'musicVolume', 0);
+        assert.equal(syncCalls, 1);
+    } finally {
+        AudioManager.instance.syncMusicState = originalSync;
+    }
 
     // 工厂注册：打开 GameLayer 走代码工厂，不请求原版 GameLayer 预制体
     const gameNode = await LayerManager.instance.open(UIID.GameLayer, { level: 2 });
@@ -103,6 +137,30 @@ test('start 初始化 LayerManager、注册 GameLayer 工厂并打开 LoadingLay
         ),
         false
     );
+    (root as any).onDestroy();
+});
+
+test('bootstrapGame 完成后调用进度 1.0 并加载播放背景音乐', async () => {
+    installDefaultBundleLoader();
+    const host = new Node('Canvas');
+    AudioManager.instance.init(host);
+    const progress: number[] = [];
+
+    await Root.bootstrapGame((ratio) => progress.push(ratio));
+
+    assert.equal(progress[progress.length - 1], 1);
+    await waitFor(
+        () =>
+            bundleCalls().some(
+                (call) =>
+                    call.bundle === 'assets_level' && call.path === 'sound/background' && call.type === AudioClip
+            ) && ((AudioManager.instance as any)._musicSource as AudioSource).playing,
+        'bootstrapGame 未加载播放背景音乐'
+    );
+    const music = (AudioManager.instance as any)._musicSource as AudioSource;
+    assert.ok(music.clip);
+    assert.equal(music.volume, 0.6);
+    assert.equal(music.loop, true);
 });
 
 function getView(): any {

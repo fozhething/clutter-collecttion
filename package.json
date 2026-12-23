@@ -5,7 +5,7 @@
     "version": "3.8.3"
   },
   "scripts": {
-    "test": "node --import ./Test/register.mjs --test Test/ConfigLoader.test.ts Test/GameModel.test.ts Test/BoardView.test.ts Test/GameLayer.test.ts Test/EventManager.test.ts Test/UserData.test.ts Test/LayerManager.test.ts Test/Root.test.ts Test/LoadingLayer.test.ts Test/HomeLayer.test.ts Test/LevelLayer.test.ts"
+    "test": "node --import ./Test/register.mjs --test Test/ConfigLoader.test.ts Test/GameModel.test.ts Test/BoardView.test.ts Test/GameLayer.test.ts Test/EventManager.test.ts Test/UserData.test.ts Test/StorageManager.test.ts Test/AudioManager.test.ts Test/PlatformManager.test.ts Test/LayerManager.test.ts Test/Root.test.ts Test/LoadingLayer.test.ts Test/HomeLayer.test.ts Test/LevelLayer.test.ts Test/WinPopup.test.ts Test/FailPopup.test.ts Test/SetPopup.test.ts Test/AddEnergyPopup.test.ts Test/StarStandardPopup.test.ts Test/FillBasketTipPopup.test.ts Test/RankPopup.test.ts Test/AlbumLayer.test.ts Test/PhotoPopup.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

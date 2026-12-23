@@ -1,6 +1,10 @@
 import { _decorator, Component, Layers, Node, ResolutionPolicy, screen, UITransform, view } from 'cc';
 import { AssetsManager } from './AssetsManager';
+import { AudioManager } from './AudioManager';
 import { ConfigLoader } from './ConfigLoader';
+import { EventManager, GameEvent } from './EventManager';
+import { UserData } from './UserData';
+import { PlatformManager } from '../platform/PlatformManager';
 import { LayerManager } from '../ui/LayerManager';
 import { UIID } from '../ui/GameUIConfig';
 import { GameLayer } from '../layers/GameLayer';
@@ -22,9 +26,19 @@ export class Root extends Component {
 
     protected onDestroy(): void {
         view.off('canvas-resize', this._applyResolution, this);
+        EventManager.instance.targetOff(this);
     }
 
     protected async start(): Promise<void> {
+        // 1. 初始化平台（非微信环境自动降级为 Mock）
+        PlatformManager.instance.configure({ mockMode: !PlatformManager.instance.isWechat });
+
+        // 2. 初始化存档与音频节点
+        UserData.instance.load();
+        AudioManager.instance.init(this.node);
+        EventManager.instance.on(GameEvent.SETTING_CHANGED, this._onSettingChanged, this);
+
+        // 3. 初始化 UI 分层管理器并注册代码构建的 GameLayer 工厂
         LayerManager.instance.init(this.node);
         LayerManager.instance.registerFactory(UIID.GameLayer, () => {
             const node = new Node('GameLayer');
@@ -34,6 +48,10 @@ export class Root extends Component {
             return node;
         });
         await LayerManager.instance.open(UIID.LoadingLayer);
+    }
+
+    private _onSettingChanged(): void {
+        AudioManager.instance.syncMusicState();
     }
 
     private _applyResolution(): void {
@@ -59,5 +77,6 @@ export class Root extends Component {
         await AssetsManager.instance.preloadCoreBundles((ratio) => onProgress?.(ratio * 0.7));
         await ConfigLoader.loadAll();
         onProgress?.(1.0);
+        void AudioManager.instance.playMusic('sound/background');
     }
 }

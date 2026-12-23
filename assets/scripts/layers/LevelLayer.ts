@@ -1,5 +1,6 @@
 import { _decorator, Button, Color, instantiate, Label, Layout, Mask, Node, Sprite, UIOpacity, UITransform } from 'cc';
 import { AssetsManager } from '../core/AssetsManager';
+import { AudioManager } from '../core/AudioManager';
 import { ConfigLoader, LevelSummaryConfig } from '../core/ConfigLoader';
 import { UserData } from '../core/UserData';
 import { BaseComp } from '../ui/BaseComp';
@@ -31,7 +32,7 @@ export class LevelLayer extends BaseComp {
         const btnDetail = this.node.getChildByPath('ndTop/btnDetail');
         if (btnDetail) {
             btnDetail.on(Node.EventType.TOUCH_END, () => {
-                void LayerManager.instance.toast('暂未开放');
+                void LayerManager.instance.open(UIID.StarStandardPopup);
             }, this);
         }
 
@@ -213,6 +214,7 @@ export class LevelLayer extends BaseComp {
                 item.on(
                     Button.EventType.CLICK,
                     () => {
+                        void AudioManager.instance.playEffect('sound/clickError');
                         void LayerManager.instance.toast('请先通关前置关卡');
                     },
                     this
@@ -237,23 +239,31 @@ export class LevelLayer extends BaseComp {
 
     public onClickPrevPage(): void {
         if (this._pageIndex <= 0) return;
+        void AudioManager.instance.playEffect('sound/clickButton');
         this._pageIndex--;
         this.renderPage();
     }
 
     public onClickNextPage(): void {
         if (this._pageIndex >= this._totalPages - 1) return;
+        void AudioManager.instance.playEffect('sound/clickButton');
         this._pageIndex++;
         this.renderPage();
     }
 
     private async onSelectLevel(level: number): Promise<void> {
+        void AudioManager.instance.playEffect('sound/clickButton');
+        if (!UserData.instance.consumeEnergy(1)) {
+            void LayerManager.instance.open(UIID.AddEnergyPopup);
+            return;
+        }
         await LayerManager.instance.open(UIID.GameLayer, { level });
         LayerManager.instance.close(UIID.LevelLayer);
         LayerManager.instance.close(UIID.HomeLayer);
     }
 
     public onClickClose(): void {
+        void AudioManager.instance.playEffect('sound/clickButton');
         this.closeSelf();
     }
 }
