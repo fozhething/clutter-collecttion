@@ -162,6 +162,16 @@ export class GameLayer extends BaseComp {
         console.log(
             `[GameLayer] 已进入第 ${config.levelId} 关「${config.levelName}」，订单 ${config.orders.length} 条，物品 ${config.content.length} 个`
         );
+
+        AnalyticsMock.trackStartLevel(config.levelId);
+
+        if (config.levelId === 1 && !UserData.instance.data.guideCompleted) {
+            void LayerManager.instance.open(UIID.Guide);
+        } else if (config.levelId === 2 && !UserData.instance.data.level2TipShown) {
+            UserData.instance.data.level2TipShown = true;
+            UserData.instance.save();
+            void LayerManager.instance.open(UIID.Level2TipPopup);
+        }
     }
 
     private _buildStaticUI(): void {
@@ -405,21 +415,7 @@ export class GameLayer extends BaseComp {
         }
 
         if (result.status === 'win') {
-            const levelId = this._model.levelId;
-            const stars = this._model.calculateStars();
-            const elapsed = Math.floor(this._model.elapsedSeconds);
-            EventManager.instance.emit(GameEvent.LEVEL_WIN, levelId, stars, elapsed);
-            UserData.instance.recordLevelWin(levelId, stars, elapsed);
-            const photo = ConfigLoader.albumPhotos.find((p) => p.level === levelId);
-            if (photo) UserData.instance.unlockPhoto(photo.photoId);
-            void AudioManager.instance.playEffect('sound/congratulations');
-            AnalyticsMock.trackFinishLevel(levelId, true, stars, elapsed);
-            void LayerManager.instance.open(UIID.WinPopup, {
-                level: levelId,
-                stars,
-                elapsed,
-                bg: this._currentConfig?.bg,
-            });
+            this._settleWin();
         } else if (result.status === 'fail') {
             EventManager.instance.emit(GameEvent.LEVEL_FAIL, 'basket_full');
             AnalyticsMock.trackFinishLevel(
@@ -461,6 +457,34 @@ export class GameLayer extends BaseComp {
                 'normal'
             );
         }
+    }
+
+    /** 结算胜利（物品点击通关与 GM 直接通关共用） */
+    private _settleWin(): void {
+        const levelId = this._model.levelId;
+        const stars = this._model.calculateStars();
+        const elapsed = Math.floor(this._model.elapsedSeconds);
+        EventManager.instance.emit(GameEvent.LEVEL_WIN, levelId, stars, elapsed);
+        UserData.instance.recordLevelWin(levelId, stars, elapsed);
+        const photo = ConfigLoader.albumPhotos.find((p) => p.level === levelId);
+        if (photo) UserData.instance.unlockPhoto(photo.photoId);
+        void AudioManager.instance.playEffect('sound/congratulations');
+        AnalyticsMock.trackFinishLevel(levelId, true, stars, elapsed);
+        void LayerManager.instance.open(UIID.WinPopup, {
+            level: levelId,
+            stars,
+            elapsed,
+            bg: this._currentConfig?.bg,
+        });
+    }
+
+    /** GM 直接通关：失败时返回 false；成功后刷新界面、结算并打开 WinPopup */
+    public debugInstantWin(): boolean {
+        if (!this._model.forceWin()) return false;
+        this._refreshLevelUI();
+        this._settleWin();
+        this._setStatus('通关成功！', 'success');
+        return true;
     }
 
     private _setStatus(text: string, tone: StatusTone): void {

@@ -6,6 +6,7 @@ import { AudioManager } from '../assets/scripts/core/AudioManager';
 import { EventManager, GameEvent } from '../assets/scripts/core/EventManager';
 import { Root } from '../assets/scripts/core/Root';
 import { UserData } from '../assets/scripts/core/UserData';
+import { PlatformManager } from '../assets/scripts/platform/PlatformManager';
 import { GameLayer } from '../assets/scripts/layers/GameLayer';
 import { UIID } from '../assets/scripts/ui/GameUIConfig';
 import { LayerManager } from '../assets/scripts/ui/LayerManager';
@@ -99,8 +100,19 @@ test('start 初始化 LayerManager、音频与存档、注册 GameLayer 工厂�
     const canvas = new Node('Canvas');
     const root = canvas.addComponent(Root);
     (root as any).onLoad();
-    await (root as any).start();
+    const configureCalls: any[] = [];
+    const originalConfigure = PlatformManager.instance.configure;
+    PlatformManager.instance.configure = (partial) => {
+        configureCalls.push(partial);
+        originalConfigure.call(PlatformManager.instance, partial);
+    };
+    try {
+        await (root as any).start();
+    } finally {
+        PlatformManager.instance.configure = originalConfigure;
+    }
 
+    assert.ok(configureCalls.some((partial) => partial.mockMode === true));
     assert.deepEqual(
         canvas.children.map((child) => child.name),
         ['LayerUI', 'LayerPopUp', 'LayerDialog', 'LayerNotify']
@@ -126,6 +138,8 @@ test('start 初始化 LayerManager、音频与存档、注册 GameLayer 工厂�
     }
 
     // 工厂注册：打开 GameLayer 走代码工厂，不请求原版 GameLayer 预制体
+    UserData.instance.data.guideCompleted = true;
+    UserData.instance.data.level2TipShown = true;
     const gameNode = await LayerManager.instance.open(UIID.GameLayer, { level: 2 });
     assert.ok(gameNode);
     assert.equal(gameNode!.name, 'GameLayer');

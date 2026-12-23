@@ -41,6 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    delete (globalThis as any).location;
     for (const comp of created) {
         EventManager.instance.targetOff(comp);
     }
@@ -251,7 +252,7 @@ test('体力为 0 时点击 btnStart：打开 AddEnergyPopup，不进入玩法�
     }
 });
 
-test('点击 btnMoreLevel 打开 LevelLayer，相册/排行/设置/加体力打开对应弹窗，侧边栏 toast，分享调用平台', async () => {
+test('点击 btnMoreLevel 打开 LevelLayer，相册/排行/设置/侧边栏/加体力打开对应弹窗，分享调用平台', async () => {
     installDefaultBundleLoader();
     const lm = LayerManager.instance;
     const opened: Array<{ id: UIID; params: any }> = [];
@@ -287,8 +288,7 @@ test('点击 btnMoreLevel 打开 LevelLayer，相册/排行/设置/加体力打�
 
         await waitFor(
             () =>
-                opened.length === 5 &&
-                toasts.length === 1 &&
+                opened.length === 6 &&
                 shareCalls.length === 1 &&
                 (AudioManager.instance as any)._effectSource.oneShotCalls.length >= 7,
             '首页入口点击未全部生效'
@@ -298,10 +298,11 @@ test('点击 btnMoreLevel 打开 LevelLayer，相册/排行/设置/加体力打�
             { id: UIID.AlbumLayer, params: undefined },
             { id: UIID.RankPopup, params: undefined },
             { id: UIID.SetPopup, params: { inGame: false } },
+            { id: UIID.SidebarPopup, params: undefined },
             { id: UIID.AddEnergyPopup, params: undefined },
             { id: UIID.LevelLayer, params: undefined },
         ]);
-        assert.deepEqual(toasts, ['暂未开放']);
+        assert.deepEqual(toasts, []);
         assert.deepEqual(shareCalls, ['']);
         const effectSource = (AudioManager.instance as any)._effectSource as any;
         assert.equal(effectSource.oneShotCalls.length, 7);
@@ -314,6 +315,54 @@ test('点击 btnMoreLevel 打开 LevelLayer，相册/排行/设置/加体力打�
         lm.open = originalOpen;
         lm.toast = originalToast;
         PlatformManager.instance.shareAppMessage = originalShare;
+    }
+});
+
+test('GM 自动入口：location.search 含 gm=1 时首页短延迟后打开 GMLayer，重复 onAdded 不重复打开', async () => {
+    const lm = LayerManager.instance;
+    const opened: Array<{ id: UIID; params: any }> = [];
+    const originalOpen = lm.open.bind(lm);
+    lm.open = (async (id: UIID, params?: any) => {
+        opened.push({ id, params });
+        return null;
+    }) as any;
+    try {
+        (globalThis as any).location = { search: '?foo=1&gm=1' };
+        const { comp } = createHomeNode();
+        comp.onAdded();
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        assert.ok(opened.some((call) => call.id === UIID.GMLayer));
+        assert.equal(opened.filter((call) => call.id === UIID.GMLayer).length, 1);
+
+        comp.onAdded();
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        assert.equal(opened.filter((call) => call.id === UIID.GMLayer).length, 1);
+    } finally {
+        lm.open = originalOpen;
+    }
+});
+
+test('GM 自动入口：无 gm=1 参数或 location 不存在时不自动打开 GM 面板', async () => {
+    const lm = LayerManager.instance;
+    const opened: UIID[] = [];
+    const originalOpen = lm.open.bind(lm);
+    lm.open = (async (id: UIID) => {
+        opened.push(id);
+        return null;
+    }) as any;
+    try {
+        const first = createHomeNode();
+        first.comp.onAdded();
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        assert.equal(opened.includes(UIID.GMLayer), false);
+
+        (globalThis as any).location = { search: '?foo=1' };
+        const second = createHomeNode();
+        second.comp.onAdded();
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        assert.equal(opened.includes(UIID.GMLayer), false);
+    } finally {
+        lm.open = originalOpen;
     }
 });
 

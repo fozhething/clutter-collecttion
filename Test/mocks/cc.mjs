@@ -204,6 +204,14 @@ export class AudioSource extends Component {
 
 export class BlockInputEvents extends Component {}
 
+export class EditBox extends Component {
+    constructor() {
+        super();
+        this.string = '';
+        this.placeholder = '';
+    }
+}
+
 export class Slider extends Component {
     constructor() {
         super();

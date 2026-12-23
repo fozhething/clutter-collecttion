@@ -5,6 +5,7 @@ import { AudioClip, AudioSource, Button, Label, Node, SpriteFrame, UITransform }
 import { AudioManager } from '../assets/scripts/core/AudioManager';
 import { ConfigLoader } from '../assets/scripts/core/ConfigLoader';
 import { EventManager, GameEvent } from '../assets/scripts/core/EventManager';
+import { StorageManager } from '../assets/scripts/core/StorageManager';
 import { UserData } from '../assets/scripts/core/UserData';
 import { GameLayer } from '../assets/scripts/layers/GameLayer';
 import { UIID } from '../assets/scripts/ui/GameUIConfig';
@@ -27,6 +28,9 @@ function resetAudio(): any {
 beforeEach(() => {
     resetMock();
     UserData.instance.reset();
+    // 默认关闭一次性引导/提示，个别用例再显式打开验证
+    UserData.instance.data.guideCompleted = true;
+    UserData.instance.data.level2TipShown = true;
     LayerManager.instance.reset();
     (GameLayer as any).current = null;
     resetAudio();
@@ -35,7 +39,7 @@ beforeEach(() => {
     originalLog = console.log;
     originalError = console.error;
     console.log = (...args: any[]) => {
-        logs.push(args.join(' '));
+        logs.push(args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '));
     };
     console.error = (...args: any[]) => {
         errors.push(args.join(' '));
@@ -880,6 +884,189 @@ test('失败音效：篮满判负播放 sound/clickError', async () => {
             (call) => call.clip.name
         );
         assert.equal(names[names.length - 1], 'sound/clickError');
+    } finally {
+        stub.restore();
+    }
+});
+
+// ===================== 第六阶段：引导、第二关提示、埋点与 GM 通关 =====================
+
+function makeSmallLevel(levelId: number, levelName: string): any {
+    return {
+        bgPosX: 0,
+        bg: '1',
+        levelName,
+        order: [{ type: 1, count: 1 }],
+        content: [
+            { id: '1-1', x: 0, y: 0 },
+            { id: '2-1', x: 0, y: 0 },
+        ],
+    };
+}
+
+test('首次进入第 1 关且未完成引导：加载成功后打开 Guide', async () => {
+    installDefaultBundleLoader({ customLevels: { 1: makeSmallLevel(1, '引导关') }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        UserData.instance.data.guideCompleted = false;
+        UserData.instance.data.level2TipShown = true;
+        await bootLayer({ level: 1 });
+        assert.equal(stub.opened.filter((call) => call.id === UIID.Guide).length, 1);
+        assert.equal(stub.opened.filter((call) => call.id === UIID.Guide)[0].params, undefined);
+    } finally {
+        stub.restore();
+    }
+});
+
+test('已完成引导或进入非第 1 关时不打开 Guide', async () => {
+    installDefaultBundleLoader({
+        customLevels: { 1: makeSmallLevel(1, '引导关'), 2: makeSmallLevel(2, '第二关') },
+        prefabForMissing: true,
+    });
+    const stub = withStubOpen();
+    try {
+        UserData.instance.data.guideCompleted = true;
+        await bootLayer({ level: 1 });
+        assert.equal(stub.opened.some((call) => call.id === UIID.Guide), false);
+    } finally {
+        stub.restore();
+    }
+
+    const stub2 = withStubOpen();
+    try {
+        UserData.instance.data.guideCompleted = false;
+        UserData.instance.data.level2TipShown = true;
+        await bootLayer({ level: 2 });
+        assert.equal(stub2.opened.some((call) => call.id === UIID.Guide), false);
+    } finally {
+        stub2.restore();
+    }
+});
+
+test('首次进入第 2 关：置位并保存 level2TipShown、打开 Level2TipPopup，再次进入不重复打开', async () => {
+    installDefaultBundleLoader({ customLevels: { 2: makeSmallLevel(2, '第二关') }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        UserData.instance.data.guideCompleted = true;
+        UserData.instance.data.level2TipShown = false;
+        const { layer } = await bootLayer({ level: 2 });
+
+        assert.equal(UserData.instance.data.level2TipShown, true);
+        assert.equal(StorageManager.getItem<any>('user_save_v1', {}).level2TipShown, true);
+        assert.equal(stub.opened.filter((call) => call.id === UIID.Level2TipPopup).length, 1);
+
+        await layer.enterLevel(2);
+        assert.equal(stub.opened.filter((call) => call.id === UIID.Level2TipPopup).length, 1);
+    } finally {
+        stub.restore();
+    }
+});
+
+test('level2TipShown 已为 true 时进入第 2 关不打开提示', async () => {
+    installDefaultBundleLoader({ customLevels: { 2: makeSmallLevel(2, '第二关') }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        UserData.instance.data.guideCompleted = true;
+        UserData.instance.data.level2TipShown = true;
+        await bootLayer({ level: 2 });
+        assert.equal(stub.opened.some((call) => call.id === UIID.Level2TipPopup), false);
+    } finally {
+        stub.restore();
+    }
+});
+
+test('埋点：成功进入关卡输出 level_start，失败关卡不输出', async () => {
+    installDefaultBundleLoader({
+        customLevels: { 1: makeSmallLevel(1, '埋点关') },
+        prefabForMissing: true,
+        omitLevelFiles: [99],
+    });
+    const stub = withStubOpen();
+    try {
+        const { layer } = await bootLayer({ level: 1 });
+        const startLogs = () =>
+            logs.filter((line) => line.includes('[Analytics:Mock] level_start'));
+        assert.equal(startLogs().length, 1);
+        assert.ok(startLogs()[0].includes('"level":1'));
+
+        await layer.enterLevel(99);
+        assert.equal(startLogs().length, 1);
+        assert.ok(logs.some((line) => line.includes('[Analytics:Mock]') && line.includes('level_start')));
+    } finally {
+        stub.restore();
+    }
+});
+
+test('debugInstantWin：正常进行中直接通关并结算，重复调用无效', async () => {
+    const level = {
+        bgPosX: 0,
+        bg: '2',
+        levelName: 'GM结算',
+        order: [{ type: 1, count: 2 }],
+        content: [
+            { id: '1-1', x: 0, y: 0 },
+            { id: '2-1', x: 0, y: 0 },
+        ],
+    };
+    installDefaultBundleLoader({ customLevels: { 90: level }, prefabForMissing: true });
+    const stub = withStubOpen();
+    const winEvents: any[] = [];
+    let progressEvents = 0;
+    const onWin = (...args: any[]) => winEvents.push(args);
+    const onProgress = () => {
+        progressEvents++;
+    };
+    EventManager.instance.on(GameEvent.LEVEL_WIN, onWin);
+    EventManager.instance.on(GameEvent.LEVEL_PROGRESS_CHANGED, onProgress);
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        (layer as any).update(7.5);
+
+        assert.equal(layer.debugInstantWin(), true);
+        const model = (layer as any)._model;
+        assert.equal(model.status, 'win');
+        assert.equal(model.isSettled, true);
+        assert.deepEqual(model.orderQueue, []);
+        assert.equal(model.currentOrder, null);
+        assert.equal(model.boardItems.length, 2);
+        assert.equal(UserData.instance.data.maxUnlockedLevel, 91);
+        assert.equal(UserData.instance.data.currentLevel, 91);
+        assert.equal(UserData.instance.data.levelStars[90], 3);
+        assert.equal(UserData.instance.data.levelBestTimes[90], 7);
+        assert.deepEqual(winEvents, [[90, 3, 7]]);
+        assert.equal(progressEvents, 1);
+        assert.equal(labelText(root, 'StatusLabel'), '通关成功！');
+        assert.equal(labelText(root, 'OrderLabel'), '当前订单：无');
+        const winCalls = stub.opened.filter((call) => call.id === UIID.WinPopup);
+        assert.equal(winCalls.length, 1);
+        assert.deepEqual(winCalls[0].params, { level: 90, stars: 3, elapsed: 7, bg: '2' });
+
+        assert.equal(layer.debugInstantWin(), false);
+        assert.equal(winEvents.length, 1);
+        assert.equal(progressEvents, 1);
+        assert.equal(stub.opened.filter((call) => call.id === UIID.WinPopup).length, 1);
+        assert.equal(UserData.instance.data.levelBestTimes[90], 7);
+    } finally {
+        EventManager.instance.off(GameEvent.LEVEL_WIN, onWin);
+        EventManager.instance.off(GameEvent.LEVEL_PROGRESS_CHANGED, onProgress);
+        stub.restore();
+    }
+});
+
+test('debugInstantWin：暂停状态下返回 false 且不结算', async () => {
+    installDefaultBundleLoader({ customLevels: { 90: makeSmallLevel(90, '暂停关') }, prefabForMissing: true });
+    const stub = withStubOpen();
+    try {
+        const { root, layer } = await bootLayer({ level: 90 });
+        layer.setPaused(true);
+        assert.equal(layer.debugInstantWin(), false);
+        const model = (layer as any)._model;
+        assert.equal(model.status, 'playing');
+        assert.equal(model.isSettled, false);
+        assert.equal(UserData.instance.data.maxUnlockedLevel, 1);
+        assert.equal(UserData.instance.data.currentLevel, 1);
+        assert.equal(stub.opened.some((call) => call.id === UIID.WinPopup), false);
+        assert.equal(labelText(root, 'StatusLabel'), '');
     } finally {
         stub.restore();
     }

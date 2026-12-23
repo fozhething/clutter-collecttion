@@ -144,6 +144,16 @@ export class GameModel {
         return this._returnBasketToBoard();
     }
 
+    /** GM 直接通关：仅在正常进行中生效；清空订单队列并进入胜利/已结算状态（棋盘物品不动） */
+    public forceWin(): boolean {
+        if (this.status !== 'playing' || this.isPaused || this.isSettled) return false;
+        this.orderQueue = [];
+        this.currentOrder = null;
+        this.status = 'win';
+        this.isSettled = true;
+        return true;
+    }
+
     /** 暂存篮全部退回 boardItems 末尾（视为上层），返回退回的物品 */
     private _returnBasketToBoard(): BasketItemState[] {
         const returned = [...this.basketItems];

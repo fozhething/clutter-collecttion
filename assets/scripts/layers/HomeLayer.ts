@@ -32,6 +32,7 @@ export class HomeLayer extends BaseComp {
     private _energyActNode: Node | null = null;
     private _albumUnreadNode: Node | null = null;
     private _uiBound = false;
+    private _gmAutoOpened = false;
 
     public override onAdded(): void {
         const fkszw = this.node.getChildByName('img_fkszw');
@@ -76,6 +77,16 @@ export class HomeLayer extends BaseComp {
         EventManager.instance.on(GameEvent.LEVEL_PROGRESS_CHANGED, this.refreshUI, this);
         EventManager.instance.on(GameEvent.ALBUM_PHOTO_UNLOCKED, this.refreshUI, this);
         PlatformManager.instance.showBannerAd();
+
+        const loc = (globalThis as any).location;
+        const search = loc && typeof loc.search === 'string' ? loc.search : '';
+        const urlFlag = /[?&]gm=1(&|$)/.test(search);
+        if (urlFlag && !this._gmAutoOpened) {
+            this._gmAutoOpened = true;
+            this.scheduleOnce(() => {
+                if (this.isValid) void LayerManager.instance.open(UIID.GMLayer);
+            }, 0.05);
+        }
     }
 
     public override onRemoved(): void {
@@ -159,7 +170,7 @@ export class HomeLayer extends BaseComp {
 
     public onClickSidebar(): void {
         void AudioManager.instance.playEffect('sound/clickButton');
-        void LayerManager.instance.toast('暂未开放');
+        void LayerManager.instance.open(UIID.SidebarPopup);
     }
 
     public onClickShare(): void {

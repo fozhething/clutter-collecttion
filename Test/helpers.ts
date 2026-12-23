@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import {
     AudioClip,
     Button,
+    EditBox,
     JsonAsset,
     Label,
     Node,
@@ -51,6 +52,7 @@ export interface NodeBuildSpec {
     button?: boolean | Record<string, any>;
     slider?: boolean | Record<string, any>;
     progressBar?: boolean | Record<string, any>;
+    editBox?: boolean | Record<string, any>;
     children?: Record<string, NodeBuildSpec>;
 }
 
@@ -86,6 +88,10 @@ export function makeNodeTree(name: string, spec: NodeBuildSpec = {}): Node {
     if (spec.progressBar !== undefined) {
         const bar = root.addComponent(ProgressBar as any) as any;
         if (typeof spec.progressBar !== 'boolean') Object.assign(bar, spec.progressBar);
+    }
+    if (spec.editBox !== undefined) {
+        const editBox = root.addComponent(EditBox as any) as any;
+        if (typeof spec.editBox !== 'boolean') Object.assign(editBox, spec.editBox);
     }
     if (spec.children) {
         for (const [childName, childSpec] of Object.entries(spec.children)) {

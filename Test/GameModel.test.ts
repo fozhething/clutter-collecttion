@@ -806,3 +806,55 @@ test('clearBasketToBoard：进行中清空暂存篮并退回棋盘，空槽恢�
     model.status = 'fail';
     assert.deepEqual(model.clearBasketToBoard(), []);
 });
+
+// ===================== 第六阶段：GM 直接通关 =====================
+
+test('forceWin：idle / 暂停 / 已结算 / 已胜利时返回 false 且状态不变', () => {
+    const idle = new GameModel();
+    assert.equal(idle.forceWin(), false);
+    assert.equal(idle.status, 'idle');
+    assert.equal(idle.isSettled, false);
+
+    const paused = new GameModel();
+    paused.initLevel(makeClosureConfig());
+    paused.isPaused = true;
+    assert.equal(paused.forceWin(), false);
+    assert.equal(paused.status, 'playing');
+    assert.equal(paused.isSettled, false);
+    assert.equal(paused.orderQueue.length, 2);
+    assert.ok(paused.currentOrder);
+
+    const settled = new GameModel();
+    settled.initLevel(makeClosureConfig());
+    settled.isSettled = true;
+    assert.equal(settled.forceWin(), false);
+    assert.equal(settled.status, 'playing');
+    assert.equal(settled.orderQueue.length, 2);
+
+    const won = new GameModel();
+    won.initLevel(makeClosureConfig({ orders: [{ type: '1', count: 1 }] }));
+    won.clickItem('1-1#0');
+    assert.equal(won.status, 'win');
+    assert.equal(won.forceWin(), false);
+    assert.equal(won.status, 'win');
+});
+
+test('forceWin：playing 时清空订单队列并进入胜利/已结算，棋盘物品不变，再次调用返回 false', () => {
+    const model = new GameModel();
+    model.initLevel(makeClosureConfig());
+    const boardSnapshot = model.boardItems.map((item) => item.instanceId);
+
+    assert.equal(model.forceWin(), true);
+    assert.equal(model.status, 'win');
+    assert.equal(model.isSettled, true);
+    assert.deepEqual(model.orderQueue, []);
+    assert.equal(model.currentOrder, null);
+    assert.deepEqual(
+        model.boardItems.map((item) => item.instanceId),
+        boardSnapshot
+    );
+
+    assert.equal(model.forceWin(), false);
+    assert.equal(model.status, 'win');
+    assert.deepEqual(model.orderQueue, []);
+});
