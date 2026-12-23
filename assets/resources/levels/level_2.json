@@ -1,0 +1,20 @@
+{
+  "levelId": 2,
+  "levelName": "零食桌",
+  "activeOrderSlots": 2,
+  "basketCapacity": 3,
+  "orders": [
+    { "type": "candy", "count": 2 },
+    { "type": "cookie", "count": 1 },
+    { "type": "juice", "count": 1 }
+  ],
+  "content": [
+    { "instanceId": "c1", "type": "candy", "assetId": "candy", "x": -220, "y": 80, "scaleX": 1.15, "scaleY": 1.15, "angle": -12 },
+    { "instanceId": "c2", "type": "candy", "assetId": "candy", "x": -60, "y": 130, "scaleX": 1.15, "scaleY": 1.15, "angle": 8 },
+    { "instanceId": "k1", "type": "cookie", "assetId": "cookie", "x": 80, "y": 90, "angle": 15 },
+    { "instanceId": "j1", "type": "juice", "assetId": "juice", "x": 220, "y": 80 },
+    { "instanceId": "c3", "type": "candy", "assetId": "candy", "x": -140, "y": -110, "scaleX": 0.9, "scaleY": 0.9, "angle": -20 },
+    { "instanceId": "k2", "type": "cookie", "assetId": "cookie", "x": 40, "y": -100, "angle": -10 },
+    { "instanceId": "j2", "type": "juice", "assetId": "juice", "x": 200, "y": -110, "angle": 6 }
+  ]
+}

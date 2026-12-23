@@ -1,0 +1,313 @@
+import {
+    _decorator,
+    Button,
+    Color,
+    Component,
+    Graphics,
+    Label,
+    Layers,
+    Node,
+    Prefab,
+    ResolutionPolicy,
+    resources,
+    screen,
+    UITransform,
+    view,
+} from 'cc';
+import { ConfigLoader, LevelConfig } from './ConfigLoader';
+import { GameModel } from './GameModel';
+import { BoardView } from './BoardView';
+
+const { ccclass } = _decorator;
+
+const DESIGN_WIDTH = 720;
+const DESIGN_HEIGHT = 1560;
+
+/** 物品分类的界面显示名（未配置的分类直接显示 type 原值） */
+const ITEM_NAMES: Record<string, string> = {
+    pencil: '铅笔',
+    eraser: '橡皮',
+    ruler: '尺子',
+    candy: '糖果',
+    cookie: '曲奇',
+    juice: '果汁',
+};
+
+/**
+ * 关卡入口与界面层：
+ * enterLevel → ConfigLoader.loadLevel → GameModel.initLevel → 刷新标题/订单/篮子 → BoardView.buildBoard。
+ * 配置数据由 ConfigLoader 读取后传给 GameModel；本局可变状态只由 GameModel 持有。
+ */
+@ccclass('GameLayer')
+export class GameLayer extends Component {
+    private readonly _model = new GameModel();
+    private _boardView: BoardView | null = null;
+    private _titleLabel: Label | null = null;
+    private _orderLabel: Label | null = null;
+    private _basketTitleLabel: Label | null = null;
+    private _statusLabel: Label | null = null;
+    private _basketRoot: Node | null = null;
+    private _enterToken = 0;
+    private _currentConfig: LevelConfig | null = null;
+
+    protected onLoad(): void {
+        this._applyResolution();
+        this._buildStaticUI();
+    }
+
+    protected async start(): Promise<void> {
+        try {
+            const prefab = await this._loadItemPrefab();
+            if (!this.isValid) return;
+            if (!this._boardView) {
+                throw new Error('[GameLayer] 棋盘节点未初始化');
+            }
+            this._boardView.init(prefab);
+            // 主场景运行后默认进入第 1 关
+            await this.enterLevel(1);
+        } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            this._setStatus(`初始化失败：${message}`, true);
+            console.error(`[GameLayer] ${message}`);
+        }
+    }
+
+    /**
+     * 切换 / 重新进入指定关卡。
+     * 加载期间记录最新请求序号，只有最新一次请求才允许刷新界面，避免旧数据覆盖新画面。
+     */
+    public async enterLevel(levelId: number): Promise<void> {
+        const token = ++this._enterToken;
+        this._setStatus(`正在进入第 ${levelId} 关…`, false);
+
+        let config: LevelConfig;
+        try {
+            config = await ConfigLoader.loadLevel(levelId);
+        } catch (err) {
+            if (token !== this._enterToken) return;
+            const message = err instanceof Error ? err.message : String(err);
+            this._setStatus(`关卡加载失败（levelId=${levelId}）：${message}`, true);
+            console.error(`[GameLayer] ${message}`);
+            return;
+        }
+
+        // 已有更新的切关请求，丢弃这次过期结果
+        if (token !== this._enterToken) return;
+
+        this._currentConfig = config;
+        this._model.initLevel(config);
+        this._refreshLevelUI();
+        if (this._boardView) {
+            this._boardView.buildBoard(config.content);
+        }
+        this._setStatus('', false);
+        console.log(
+            `[GameLayer] 已进入第 ${config.levelId} 关「${config.levelName}」，订单 ${config.orders.length} 条，物品 ${config.content.length} 个`
+        );
+    }
+
+    private _applyResolution(): void {
+        const size = screen.windowSize;
+        if (!size || size.width <= 0 || size.height <= 0) {
+            view.setDesignResolutionSize(DESIGN_WIDTH, DESIGN_HEIGHT, ResolutionPolicy.SHOW_ALL);
+            return;
+        }
+        const aspect = size.width / size.height;
+        const designAspect = DESIGN_WIDTH / DESIGN_HEIGHT;
+        if (aspect > 0.62) {
+            // 横屏或较宽的桌面浏览器窗口：等比完整展示竖屏画面
+            view.setDesignResolutionSize(DESIGN_WIDTH, DESIGN_HEIGHT, ResolutionPolicy.SHOW_ALL);
+        } else if (aspect > designAspect) {
+            view.setDesignResolutionSize(DESIGN_WIDTH, DESIGN_HEIGHT, ResolutionPolicy.FIXED_HEIGHT);
+        } else {
+            view.setDesignResolutionSize(DESIGN_WIDTH, DESIGN_HEIGHT, ResolutionPolicy.FIXED_WIDTH);
+        }
+    }
+
+    private _buildStaticUI(): void {
+        const root = this.node;
+
+        const bg = new Node('Background');
+        bg.layer = Layers.Enum.UI_2D;
+        const bgTransform = bg.addComponent(UITransform);
+        bgTransform.setContentSize(DESIGN_WIDTH, DESIGN_HEIGHT);
+        const bgGraphics = bg.addComponent(Graphics);
+        bgGraphics.fillColor = new Color(248, 243, 234, 255);
+        bgGraphics.rect(-DESIGN_WIDTH / 2, -DESIGN_HEIGHT / 2, DESIGN_WIDTH, DESIGN_HEIGHT);
+        bgGraphics.fill();
+        root.addChild(bg);
+
+        this._titleLabel = this._createLabel(root, 'TitleLabel', '', 46, new Color(72, 52, 36, 255), 0, 660, 660, 70);
+        this._orderLabel = this._createLabel(root, 'OrderLabel', '', 32, new Color(96, 72, 50, 255), 0, 570, 680, 60);
+
+        this._createButton(root, '第 1 关', -110, 470, () => {
+            void this.enterLevel(1);
+        });
+        this._createButton(root, '第 2 关', 110, 470, () => {
+            void this.enterLevel(2);
+        });
+
+        const boardNode = new Node('Board');
+        boardNode.layer = Layers.Enum.UI_2D;
+        boardNode.setPosition(0, 0, 0);
+        const boardTransform = boardNode.addComponent(UITransform);
+        boardTransform.setContentSize(DESIGN_WIDTH, DESIGN_HEIGHT);
+        root.addChild(boardNode);
+        this._boardView = boardNode.addComponent(BoardView);
+
+        this._basketTitleLabel = this._createLabel(root, 'BasketTitleLabel', '暂存篮：0/0', 30, new Color(96, 72, 50, 255), 0, -540, 500, 50);
+
+        const basketRoot = new Node('BasketRoot');
+        basketRoot.layer = Layers.Enum.UI_2D;
+        basketRoot.setPosition(0, -640, 0);
+        const basketTransform = basketRoot.addComponent(UITransform);
+        basketTransform.setContentSize(680, 100);
+        root.addChild(basketRoot);
+        this._basketRoot = basketRoot;
+
+        this._statusLabel = this._createLabel(root, 'StatusLabel', '', 24, new Color(180, 60, 50, 255), 0, -730, 680, 40);
+    }
+
+    private _refreshLevelUI(): void {
+        const model = this._model;
+        if (this._titleLabel) {
+            this._titleLabel.string = `第 ${model.levelId} 关：${model.levelName}`;
+        }
+
+        const orderCount = Math.max(1, Math.min(model.activeOrderSlots || 1, model.orderQueue.length));
+        const activeOrders = model.orderQueue.slice(0, orderCount);
+        if (this._orderLabel) {
+            this._orderLabel.string =
+                activeOrders.length > 0
+                    ? `当前订单：${activeOrders
+                          .map((order) => `${GameLayer._getItemName(order.type)} ${order.collectedCount}/${order.targetCount}`)
+                          .join('  |  ')}`
+                    : '当前订单：无';
+        }
+
+        this._refreshBasket();
+    }
+
+    private _refreshBasket(): void {
+        const model = this._model;
+        const basketRoot = this._basketRoot;
+        if (!basketRoot) return;
+
+        if (this._basketTitleLabel) {
+            this._basketTitleLabel.string = `暂存篮：${model.basketItems.length}/${model.basketCapacity}`;
+        }
+
+        const oldChildren = [...basketRoot.children];
+        basketRoot.removeAllChildren();
+        for (const child of oldChildren) {
+            child.destroy();
+        }
+
+        const slotWidth = 180;
+        const slotHeight = 80;
+        const gap = 30;
+        const capacity = Math.max(0, model.basketCapacity);
+        if (capacity === 0) return;
+
+        const totalWidth = capacity * slotWidth + (capacity - 1) * gap;
+        const startX = -totalWidth / 2 + slotWidth / 2;
+
+        for (let i = 0; i < capacity; i++) {
+            const slot = new Node(`BasketSlot_${i}`);
+            slot.layer = Layers.Enum.UI_2D;
+            slot.setPosition(startX + i * (slotWidth + gap), 0, 0);
+            const slotTransform = slot.addComponent(UITransform);
+            slotTransform.setContentSize(slotWidth, slotHeight);
+
+            const graphics = slot.addComponent(Graphics);
+            graphics.fillColor = new Color(255, 252, 245, 255);
+            graphics.roundRect(-slotWidth / 2, -slotHeight / 2, slotWidth, slotHeight, 16);
+            graphics.fill();
+            graphics.strokeColor = new Color(190, 170, 140, 255);
+            graphics.lineWidth = 3;
+            graphics.roundRect(-slotWidth / 2, -slotHeight / 2, slotWidth, slotHeight, 16);
+            graphics.stroke();
+
+            basketRoot.addChild(slot);
+
+            const item = model.basketItems[i];
+            const text = item ? item.assetId : '空';
+            const color = item ? new Color(72, 52, 36, 255) : new Color(160, 155, 145, 255);
+            this._createLabel(slot, 'SlotLabel', text, 28, color, 0, 0, slotWidth - 16, slotHeight - 10);
+        }
+    }
+
+    private _createLabel(
+        parent: Node,
+        name: string,
+        text: string,
+        fontSize: number,
+        color: Color,
+        x: number,
+        y: number,
+        width: number,
+        height: number
+    ): Label {
+        const node = new Node(name);
+        node.layer = Layers.Enum.UI_2D;
+        node.setPosition(x, y, 0);
+        const transform = node.addComponent(UITransform);
+        transform.setContentSize(width, height);
+        const label = node.addComponent(Label);
+        label.string = text;
+        label.fontSize = fontSize;
+        label.lineHeight = fontSize + 8;
+        label.color = color;
+        label.horizontalAlign = Label.HorizontalAlign.CENTER;
+        label.verticalAlign = Label.VerticalAlign.CENTER;
+        parent.addChild(node);
+        return label;
+    }
+
+    private _createButton(parent: Node, text: string, x: number, y: number, onClick: () => void): Node {
+        const width = 160;
+        const height = 64;
+        const node = new Node(`Button_${text}`);
+        node.layer = Layers.Enum.UI_2D;
+        node.setPosition(x, y, 0);
+        const transform = node.addComponent(UITransform);
+        transform.setContentSize(width, height);
+
+        const graphics = node.addComponent(Graphics);
+        graphics.fillColor = new Color(86, 140, 210, 255);
+        graphics.roundRect(-width / 2, -height / 2, width, height, 16);
+        graphics.fill();
+
+        const button = node.addComponent(Button);
+        button.transition = Button.Transition.SCALE;
+        button.zoomScale = 0.94;
+        button.target = node;
+        node.on(Button.EventType.CLICK, onClick, this);
+
+        this._createLabel(node, 'Label', text, 28, new Color(255, 255, 255, 255), 0, 0, width, height);
+        parent.addChild(node);
+        return node;
+    }
+
+    private _setStatus(text: string, isError: boolean): void {
+        if (!this._statusLabel) return;
+        this._statusLabel.string = text;
+        this._statusLabel.color = isError ? new Color(180, 60, 50, 255) : new Color(120, 110, 100, 255);
+    }
+
+    private _loadItemPrefab(): Promise<Prefab> {
+        return new Promise<Prefab>((resolve, reject) => {
+            resources.load('prefab/Item', Prefab, (err, prefab) => {
+                if (err || !prefab) {
+                    reject(new Error(`[GameLayer] 加载物品预制体失败 resources/prefab/Item.prefab：${err ? err.message : '未知错误'}`));
+                    return;
+                }
+                resolve(prefab);
+            });
+        });
+    }
+
+    private static _getItemName(type: string): string {
+        return ITEM_NAMES[type] || type;
+    }
+}

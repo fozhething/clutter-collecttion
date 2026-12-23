@@ -3,5 +3,12 @@
   "uuid": "f358cba3-d0b2-4576-9397-5645d8639003",
   "creator": {
     "version": "3.8.3"
+  },
+  "scripts": {
+    "test": "node --import ./assets/Test/register.mjs --test assets/Test/ConfigLoader.test.ts assets/Test/GameModel.test.ts assets/Test/BoardView.test.ts assets/Test/GameLayer.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
   }
 }
