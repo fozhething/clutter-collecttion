@@ -340,3 +340,292 @@ test('onLoad 按窗口比例设置设计分辨率', () => {
         policy: ResolutionPolicy.FIXED_WIDTH,
     });
 });
+
+// ===================== 第二阶段：点击与收集闭环 =====================
+
+function statusColor(root: Node): { r: number; g: number; b: number; a: number } {
+    const color = labelOf(root, 'StatusLabel').color;
+    return { r: color.r, g: color.g, b: color.b, a: color.a };
+}
+
+function clickItemNode(root: Node, instanceId: string): Node {
+    const board = boardNodeOf(root);
+    const node = board.getChildByName(instanceId);
+    assert.ok(node, `棋盘上找不到物品节点 ${instanceId}`);
+    node.emit(Node.EventType.TOUCH_END);
+    return node;
+}
+
+function makeClosureLevel(levelId = 1): any {
+    return {
+        levelId,
+        levelName: '闭环测试',
+        activeOrderSlots: 1,
+        basketCapacity: 1,
+        orders: [
+            { type: 'pencil', count: 1 },
+            { type: 'eraser', count: 1 },
+        ],
+        content: [
+            { instanceId: 'p1', type: 'pencil', assetId: 'pencil', x: 0, y: 0 },
+            { instanceId: 'e1', type: 'eraser', assetId: 'eraser', x: 0, y: 0 },
+            { instanceId: 'r1', type: 'ruler', assetId: 'ruler', x: 0, y: 0 },
+        ],
+    };
+}
+
+function installCustomLevelLoader(level: any): void {
+    getMock().setLoadHandler((reqPath: string, type: any, cb: any) => {
+        if (type === Prefab && reqPath === 'prefab/Item') {
+            queueMicrotask(() => cb(null, makeItemPrefab()));
+            return;
+        }
+        if (type === JsonAsset) {
+            queueMicrotask(() => cb(null, makeJsonAsset(JSON.parse(JSON.stringify(level)))));
+            return;
+        }
+        queueMicrotask(() => cb(new Error(`mock 找不到资源 ${reqPath}`), null));
+    });
+}
+
+test('第 1 关点击 p1：订单变为 1/2、节点销毁、提示已交付，重复点击已销毁 id 无变化', async () => {
+    installDefaultLoader();
+    const { root, layer } = await bootLayer();
+    const board = boardNodeOf(root);
+
+    const p1Node = clickItemNode(root, 'p1');
+
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：铅笔 1/2');
+    assert.deepEqual(boardItemNames(root), ['p2', 'e1', 'r1']);
+    assert.equal(board.children.includes(p1Node), false);
+    assert.equal((p1Node as any)._destroyed, true);
+    assert.equal(p1Node.parent, null);
+    assert.equal(labelText(root, 'StatusLabel'), '已交付：铅笔');
+    assert.deepEqual(statusColor(root), { r: 120, g: 110, b: 100, a: 255 });
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/2');
+
+    // 重复点击已销毁物品：节点事件与直接回调都不应改变界面
+    p1Node.emit(Node.EventType.TOUCH_END);
+    (layer as any)._handleItemClick('p1');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：铅笔 1/2');
+    assert.deepEqual(boardItemNames(root), ['p2', 'e1', 'r1']);
+    assert.equal(labelText(root, 'StatusLabel'), '已交付：铅笔');
+    assert.ok(logs.some((line) => line.includes('p1') && line.includes('order') && line.includes('playing')));
+});
+
+test('第 1 关完整通关：暂存、交付、连续自动抵扣后显示通关成功', async () => {
+    installDefaultLoader();
+    const { root } = await bootLayer();
+
+    clickItemNode(root, 'e1');
+    assert.equal(labelText(root, 'StatusLabel'), '已暂存：橡皮（1/2）');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/2');
+    assert.deepEqual(slotTexts(root), ['eraser', '空']);
+    assert.deepEqual(boardItemNames(root), ['p1', 'p2', 'r1']);
+    assert.deepEqual(statusColor(root), { r: 120, g: 110, b: 100, a: 255 });
+
+    clickItemNode(root, 'r1');
+    assert.equal(labelText(root, 'StatusLabel'), '已暂存：尺子（2/2）');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：2/2');
+    assert.deepEqual(slotTexts(root), ['eraser', 'ruler']);
+    assert.deepEqual(boardItemNames(root), ['p1', 'p2']);
+
+    clickItemNode(root, 'p1');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：铅笔 1/2');
+    assert.equal(labelText(root, 'StatusLabel'), '已交付：铅笔');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：2/2');
+    assert.deepEqual(boardItemNames(root), ['p2']);
+
+    const p2Node = clickItemNode(root, 'p2');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：无');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/2');
+    assert.deepEqual(slotTexts(root), ['空', '空']);
+    assert.deepEqual(boardItemNames(root), []);
+    assert.equal((p2Node as any)._destroyed, true);
+    assert.equal(labelText(root, 'StatusLabel'), '通关成功！');
+    assert.deepEqual(statusColor(root), { r: 60, g: 140, b: 80, a: 255 });
+    assert.equal(errors.length, 0);
+    assert.ok(logs.some((line) => line.includes('p2') && line.includes('win')));
+});
+
+test('失败流程：先点 e1 进篮，再点 r1 触发失败；失败后继续点击无变化', async () => {
+    installCustomLevelLoader(makeClosureLevel(1));
+    const { root } = await bootLayer();
+    const board = boardNodeOf(root);
+
+    clickItemNode(root, 'e1');
+    assert.equal(labelText(root, 'StatusLabel'), '已暂存：橡皮（1/1）');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/1');
+    assert.deepEqual(slotTexts(root), ['eraser']);
+    assert.deepEqual(boardItemNames(root), ['p1', 'r1']);
+
+    const r1Node = clickItemNode(root, 'r1');
+    assert.equal(labelText(root, 'StatusLabel'), '暂存篮已满，挑战失败');
+    assert.deepEqual(statusColor(root), { r: 180, g: 60, b: 50, a: 255 });
+    assert.equal((r1Node as any)._destroyed, true);
+    assert.deepEqual(boardItemNames(root), ['p1']);
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/1');
+    assert.deepEqual(slotTexts(root), ['eraser']);
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：铅笔 0/1');
+
+    // 失败后继续点击棋盘剩余物品：无任何变化
+    clickItemNode(root, 'p1');
+    assert.deepEqual(boardItemNames(root), ['p1']);
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：铅笔 0/1');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/1');
+    assert.deepEqual(slotTexts(root), ['eraser']);
+    assert.equal(labelText(root, 'StatusLabel'), '暂存篮已满，挑战失败');
+    assert.equal(board.children.includes(board.getChildByName('p1')!), true);
+});
+
+test('切关重置：失败后调用 enterLevel(1)，订单、暂存篮、提示与物品恢复初始并可重新点击', async () => {
+    installCustomLevelLoader(makeClosureLevel(1));
+    const { root, layer } = await bootLayer();
+
+    clickItemNode(root, 'e1');
+    clickItemNode(root, 'r1');
+    assert.equal(labelText(root, 'StatusLabel'), '暂存篮已满，挑战失败');
+
+    await layer.enterLevel(1);
+
+    assert.equal(labelText(root, 'TitleLabel'), '第 1 关：闭环测试');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：铅笔 0/1');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/1');
+    assert.deepEqual(slotTexts(root), ['空']);
+    assert.deepEqual(boardItemNames(root), ['p1', 'e1', 'r1']);
+    assert.equal(labelText(root, 'StatusLabel'), '');
+    assert.deepEqual(statusColor(root), { r: 120, g: 110, b: 100, a: 255 });
+
+    // 重置后可以重新开始点击
+    clickItemNode(root, 'e1');
+    assert.equal(labelText(root, 'StatusLabel'), '已暂存：橡皮（1/1）');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/1');
+    assert.deepEqual(slotTexts(root), ['eraser']);
+    assert.deepEqual(boardItemNames(root), ['p1', 'r1']);
+});
+
+test('通关后重新进入关卡：订单、篮子、提示与物品恢复初始并可重新点击', async () => {
+    installDefaultLoader();
+    const { root, layer } = await bootLayer();
+
+    clickItemNode(root, 'e1');
+    clickItemNode(root, 'r1');
+    clickItemNode(root, 'p1');
+    clickItemNode(root, 'p2');
+    assert.equal(labelText(root, 'StatusLabel'), '通关成功！');
+
+    await layer.enterLevel(1);
+
+    assert.equal(labelText(root, 'TitleLabel'), '第 1 关：文具桌');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：铅笔 0/2');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/2');
+    assert.deepEqual(slotTexts(root), ['空', '空']);
+    assert.deepEqual(boardItemNames(root), ['p1', 'p2', 'e1', 'r1']);
+    assert.equal(labelText(root, 'StatusLabel'), '');
+
+    clickItemNode(root, 'e1');
+    assert.equal(labelText(root, 'StatusLabel'), '已暂存：橡皮（1/2）');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/2');
+});
+
+test('订单完成但未胜利时提示订单完成及中文名，颜色为 success', async () => {
+    installCustomLevelLoader({
+        levelId: 91,
+        levelName: '订单完成测试',
+        activeOrderSlots: 1,
+        basketCapacity: 2,
+        orders: [
+            { type: 'pencil', count: 1 },
+            { type: 'eraser', count: 1 },
+        ],
+        content: [
+            { instanceId: 'p1', type: 'pencil', assetId: 'pencil', x: 0, y: 0 },
+            { instanceId: 'e1', type: 'eraser', assetId: 'eraser', x: 0, y: 0 },
+        ],
+    });
+    const { root } = await bootLayer();
+
+    clickItemNode(root, 'p1');
+
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：橡皮 0/1');
+    assert.equal(labelText(root, 'StatusLabel'), '订单完成：铅笔');
+    assert.deepEqual(statusColor(root), { r: 60, g: 140, b: 80, a: 255 });
+    assert.deepEqual(boardItemNames(root), ['e1']);
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/2');
+
+    clickItemNode(root, 'e1');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：无');
+    assert.equal(labelText(root, 'StatusLabel'), '通关成功！');
+});
+
+test('第 2 关：两个激活订单并排显示，非激活物品进暂存篮，订单完成后自动抵扣', async () => {
+    installDefaultLoader();
+    const { root } = await bootLayer();
+
+    clickButton(root, 'Button_第 2 关');
+    await waitFor(() => labelText(root, 'TitleLabel') === '第 2 关：零食桌', '未切换到第 2 关');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：糖果 0/2  |  曲奇 0/1');
+
+    // 果汁不是当前激活订单（糖果、曲奇），先进入暂存篮
+    clickItemNode(root, 'j1');
+    assert.equal(labelText(root, 'StatusLabel'), '已暂存：果汁（1/3）');
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：1/3');
+    assert.deepEqual(slotTexts(root), ['juice', '空', '空']);
+    assert.deepEqual(boardItemNames(root), ['c1', 'c2', 'k1', 'c3', 'k2', 'j2']);
+
+    clickItemNode(root, 'c1');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：糖果 1/2  |  曲奇 0/1');
+    assert.equal(labelText(root, 'StatusLabel'), '已交付：糖果');
+    assert.deepEqual(boardItemNames(root), ['c2', 'k1', 'c3', 'k2', 'j2']);
+
+    // c2 完成糖果订单：曲奇/果汁补位，暂存篮中的果汁自动抵扣并完成果汁订单
+    clickItemNode(root, 'c2');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：曲奇 0/1');
+    assert.equal(labelText(root, 'StatusLabel'), '订单完成：糖果、果汁');
+    assert.deepEqual(statusColor(root), { r: 60, g: 140, b: 80, a: 255 });
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/3');
+    assert.deepEqual(slotTexts(root), ['空', '空', '空']);
+    assert.deepEqual(boardItemNames(root), ['k1', 'c3', 'k2', 'j2']);
+
+    clickItemNode(root, 'k1');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：无');
+    assert.equal(labelText(root, 'StatusLabel'), '通关成功！');
+    assert.deepEqual(boardItemNames(root), ['c3', 'k2', 'j2']);
+});
+
+test('一次点击连续完成多个订单且未胜利时，提示用顿号连接订单中文名', async () => {
+    installCustomLevelLoader({
+        levelId: 92,
+        levelName: '连续完成测试',
+        activeOrderSlots: 1,
+        basketCapacity: 2,
+        orders: [
+            { type: 'pencil', count: 1 },
+            { type: 'eraser', count: 1 },
+            { type: 'ruler', count: 1 },
+            { type: 'ruler', count: 1 },
+        ],
+        content: [
+            { instanceId: 'p1', type: 'pencil', assetId: 'pencil', x: 0, y: 0 },
+            { instanceId: 'e1', type: 'eraser', assetId: 'eraser', x: 0, y: 0 },
+            { instanceId: 'r1', type: 'ruler', assetId: 'ruler', x: 0, y: 0 },
+            { instanceId: 'r2', type: 'ruler', assetId: 'ruler', x: 0, y: 0 },
+        ],
+    });
+    const { root } = await bootLayer();
+
+    clickItemNode(root, 'e1');
+    clickItemNode(root, 'r1');
+    clickItemNode(root, 'p1');
+
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：尺子 0/1');
+    assert.equal(labelText(root, 'StatusLabel'), '订单完成：铅笔、橡皮、尺子');
+    assert.deepEqual(statusColor(root), { r: 60, g: 140, b: 80, a: 255 });
+    assert.equal(labelText(root, 'BasketTitleLabel'), '暂存篮：0/2');
+    assert.deepEqual(slotTexts(root), ['空', '空']);
+    assert.deepEqual(boardItemNames(root), ['r2']);
+
+    clickItemNode(root, 'r2');
+    assert.equal(labelText(root, 'OrderLabel'), '当前订单：无');
+    assert.equal(labelText(root, 'StatusLabel'), '通关成功！');
+});

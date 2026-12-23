@@ -235,3 +235,91 @@ test('物品节点带 assetId 文本标签，字号与居中样式符合设计',
         { width: 134, height: 60 }
     );
 });
+
+// ===================== 第二阶段：点击与收集闭环 =====================
+
+test('物品节点触发 TOUCH_END 时 onItemClick 收到自己的 instanceId', () => {
+    const { boardNode, view } = createBoard();
+    view.init(makeItemPrefab());
+    const clicked: string[] = [];
+    view.onItemClick = (instanceId) => clicked.push(instanceId);
+
+    view.buildBoard([
+        entry({ instanceId: 'p1' }),
+        entry({ instanceId: 'p2' }),
+    ]);
+
+    boardNode.children[0].emit(Node.EventType.TOUCH_END);
+    assert.deepEqual(clicked, ['p1']);
+
+    boardNode.children[1].emit(Node.EventType.TOUCH_END);
+    assert.deepEqual(clicked, ['p1', 'p2']);
+
+    // 未注入回调时点击不报错
+    view.onItemClick = null;
+    boardNode.children[0].emit(Node.EventType.TOUCH_END);
+    assert.deepEqual(clicked, ['p1', 'p2']);
+});
+
+test('removeItem 移除并销毁指定节点并返回 true，重复或不存在返回 false', () => {
+    const { boardNode, view } = createBoard();
+    view.init(makeItemPrefab());
+    view.buildBoard([
+        entry({ instanceId: 'p1' }),
+        entry({ instanceId: 'p2' }),
+    ]);
+
+    const p1 = boardNode.getChildByName('p1')!;
+    assert.ok(p1);
+
+    assert.equal(view.removeItem('p1'), true);
+    assert.equal(boardNode.getChildByName('p1'), null);
+    assert.equal(boardNode.children.includes(p1), false);
+    assert.equal((p1 as any)._destroyed, true);
+    assert.equal(p1.parent, null);
+    assert.deepEqual(
+        boardNode.children.map((node) => node.name),
+        ['p2']
+    );
+
+    assert.equal(view.removeItem('p1'), false);
+    assert.equal(view.removeItem('missing'), false);
+    assert.deepEqual(
+        boardNode.children.map((node) => node.name),
+        ['p2']
+    );
+
+    // 被移除节点不再触发点击回调
+    const clicked: string[] = [];
+    view.onItemClick = (instanceId) => clicked.push(instanceId);
+    p1.emit(Node.EventType.TOUCH_END);
+    assert.deepEqual(clicked, []);
+});
+
+test('buildBoard 重建后旧节点点击不再触发回调，新节点正常回调', () => {
+    const { boardNode, view } = createBoard();
+    view.init(makeItemPrefab());
+    const clicked: string[] = [];
+    view.onItemClick = (instanceId) => clicked.push(instanceId);
+
+    view.buildBoard([
+        entry({ instanceId: 'p1' }),
+        entry({ instanceId: 'p2' }),
+    ]);
+    const [oldP1, oldP2] = boardNode.children;
+
+    oldP1.emit(Node.EventType.TOUCH_END);
+    assert.deepEqual(clicked, ['p1']);
+
+    view.buildBoard([entry({ instanceId: 'c1', type: 'candy', assetId: 'candy' })]);
+    assert.equal((oldP1 as any)._destroyed, true);
+    assert.equal((oldP2 as any)._destroyed, true);
+    assert.equal(boardNode.children.length, 1);
+
+    oldP1.emit(Node.EventType.TOUCH_END);
+    oldP2.emit(Node.EventType.TOUCH_END);
+    assert.deepEqual(clicked, ['p1']);
+
+    boardNode.children[0].emit(Node.EventType.TOUCH_END);
+    assert.deepEqual(clicked, ['p1', 'c1']);
+});

@@ -20,11 +20,27 @@ export class BoardView extends Component {
         juice: new Color(150, 220, 160, 255),
     };
 
+    /** 物品点击回调：只上报被点击物品的 instanceId，不做规则判断 */
+    public onItemClick: ((instanceId: string) => void) | null = null;
+
     private _itemPrefab: Prefab | null = null;
+    private _itemClickHandlers = new Map<Node, () => void>();
 
     /** 由 GameLayer 在预加载预制体后传入 */
     public init(itemPrefab: Prefab): void {
         this._itemPrefab = itemPrefab;
+    }
+
+    /** 按 instanceId 移除并销毁单个物品节点 */
+    public removeItem(instanceId: string): boolean {
+        const node = this.node.getChildByName(instanceId);
+        if (!node) {
+            return false;
+        }
+        this._unbindItemClick(node);
+        this.node.removeChild(node);
+        node.destroy();
+        return true;
     }
 
     /**
@@ -51,7 +67,16 @@ export class BoardView extends Component {
         const oldChildren = [...this.node.children];
         this.node.removeAllChildren();
         for (const child of oldChildren) {
+            this._unbindItemClick(child);
             child.destroy();
+        }
+    }
+
+    private _unbindItemClick(node: Node): void {
+        const handler = this._itemClickHandlers.get(node);
+        if (handler) {
+            node.off(Node.EventType.TOUCH_END, handler, this);
+            this._itemClickHandlers.delete(node);
         }
     }
 
@@ -86,6 +111,13 @@ export class BoardView extends Component {
         label.horizontalAlign = Label.HorizontalAlign.CENTER;
         label.verticalAlign = Label.VerticalAlign.CENTER;
         node.addChild(labelNode);
+
+        const instanceId = entry.instanceId;
+        const handleTouchEnd = () => {
+            this.onItemClick?.(instanceId);
+        };
+        node.on(Node.EventType.TOUCH_END, handleTouchEnd, this);
+        this._itemClickHandlers.set(node, handleTouchEnd);
 
         return node;
     }

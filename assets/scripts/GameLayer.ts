@@ -15,13 +15,16 @@ import {
     view,
 } from 'cc';
 import { ConfigLoader, LevelConfig } from './ConfigLoader';
-import { GameModel } from './GameModel';
+import { ClickResult, GameModel } from './GameModel';
 import { BoardView } from './BoardView';
 
 const { ccclass } = _decorator;
 
 const DESIGN_WIDTH = 720;
 const DESIGN_HEIGHT = 1560;
+
+/** StatusLabel 颜色语义：普通提示 / 错误 / 成功 */
+type StatusTone = 'normal' | 'error' | 'success';
 
 /** 物品分类的界面显示名（未配置的分类直接显示 type 原值） */
 const ITEM_NAMES: Record<string, string> = {
@@ -67,7 +70,7 @@ export class GameLayer extends Component {
             await this.enterLevel(1);
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
-            this._setStatus(`初始化失败：${message}`, true);
+            this._setStatus(`初始化失败：${message}`, 'error');
             console.error(`[GameLayer] ${message}`);
         }
     }
@@ -78,7 +81,7 @@ export class GameLayer extends Component {
      */
     public async enterLevel(levelId: number): Promise<void> {
         const token = ++this._enterToken;
-        this._setStatus(`正在进入第 ${levelId} 关…`, false);
+        this._setStatus(`正在进入第 ${levelId} 关…`, 'normal');
 
         let config: LevelConfig;
         try {
@@ -86,7 +89,7 @@ export class GameLayer extends Component {
         } catch (err) {
             if (token !== this._enterToken) return;
             const message = err instanceof Error ? err.message : String(err);
-            this._setStatus(`关卡加载失败（levelId=${levelId}）：${message}`, true);
+            this._setStatus(`关卡加载失败（levelId=${levelId}）：${message}`, 'error');
             console.error(`[GameLayer] ${message}`);
             return;
         }
@@ -100,7 +103,7 @@ export class GameLayer extends Component {
         if (this._boardView) {
             this._boardView.buildBoard(config.content);
         }
-        this._setStatus('', false);
+        this._setStatus('', 'normal');
         console.log(
             `[GameLayer] 已进入第 ${config.levelId} 关「${config.levelName}」，订单 ${config.orders.length} 条，物品 ${config.content.length} 个`
         );
@@ -154,6 +157,7 @@ export class GameLayer extends Component {
         boardTransform.setContentSize(DESIGN_WIDTH, DESIGN_HEIGHT);
         root.addChild(boardNode);
         this._boardView = boardNode.addComponent(BoardView);
+        this._boardView.onItemClick = (instanceId) => this._handleItemClick(instanceId);
 
         this._basketTitleLabel = this._createLabel(root, 'BasketTitleLabel', '暂存篮：0/0', 30, new Color(96, 72, 50, 255), 0, -540, 500, 50);
 
@@ -165,7 +169,7 @@ export class GameLayer extends Component {
         root.addChild(basketRoot);
         this._basketRoot = basketRoot;
 
-        this._statusLabel = this._createLabel(root, 'StatusLabel', '', 24, new Color(180, 60, 50, 255), 0, -730, 680, 40);
+        this._statusLabel = this._createLabel(root, 'StatusLabel', '', 24, new Color(120, 110, 100, 255), 0, -730, 680, 40);
     }
 
     private _refreshLevelUI(): void {
@@ -174,8 +178,7 @@ export class GameLayer extends Component {
             this._titleLabel.string = `第 ${model.levelId} 关：${model.levelName}`;
         }
 
-        const orderCount = Math.max(1, Math.min(model.activeOrderSlots || 1, model.orderQueue.length));
-        const activeOrders = model.orderQueue.slice(0, orderCount);
+        const activeOrders = model.getActiveOrders();
         if (this._orderLabel) {
             this._orderLabel.string =
                 activeOrders.length > 0
@@ -289,10 +292,58 @@ export class GameLayer extends Component {
         return node;
     }
 
-    private _setStatus(text: string, isError: boolean): void {
+    /** 物品节点点击入口：转交模型判定，同步移除节点、刷新界面并提示结果 */
+    private _handleItemClick(instanceId: string): void {
+        const result = this._model.clickItem(instanceId);
+        // 无效点击（状态不允许或物品不存在）静默忽略，不改界面
+        if (result.item === null) return;
+
+        if (this._boardView) {
+            this._boardView.removeItem(instanceId);
+        }
+        this._refreshLevelUI();
+        this._updateClickStatus(result);
+        console.log(`[GameLayer] 点击物品 ${instanceId}，去向 ${result.target}，状态 ${result.status}`);
+    }
+
+    /** 按点击结果设置 StatusLabel 文案与颜色（胜利/失败优先于订单完成） */
+    private _updateClickStatus(result: ClickResult): void {
+        if (result.status === 'win') {
+            this._setStatus('通关成功！', 'success');
+            return;
+        }
+        if (result.status === 'fail') {
+            this._setStatus('暂存篮已满，挑战失败', 'error');
+            return;
+        }
+        if (result.completedOrderTypes.length > 0) {
+            const names = result.completedOrderTypes.map((type) => GameLayer._getItemName(type)).join('、');
+            this._setStatus(`订单完成：${names}`, 'success');
+            return;
+        }
+        if (!result.item) return;
+        if (result.target === 'order') {
+            this._setStatus(`已交付：${GameLayer._getItemName(result.item.type)}`, 'normal');
+            return;
+        }
+        if (result.target === 'basket') {
+            this._setStatus(
+                `已暂存：${GameLayer._getItemName(result.item.type)}（${this._model.basketItems.length}/${this._model.basketCapacity}）`,
+                'normal'
+            );
+        }
+    }
+
+    private _setStatus(text: string, tone: StatusTone): void {
         if (!this._statusLabel) return;
         this._statusLabel.string = text;
-        this._statusLabel.color = isError ? new Color(180, 60, 50, 255) : new Color(120, 110, 100, 255);
+        if (tone === 'error') {
+            this._statusLabel.color = new Color(180, 60, 50, 255);
+        } else if (tone === 'success') {
+            this._statusLabel.color = new Color(60, 140, 80, 255);
+        } else {
+            this._statusLabel.color = new Color(120, 110, 100, 255);
+        }
     }
 
     private _loadItemPrefab(): Promise<Prefab> {

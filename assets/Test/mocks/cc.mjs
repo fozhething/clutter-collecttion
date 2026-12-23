@@ -216,6 +216,8 @@ export class Node {
     }
 }
 
+Node.EventType = { TOUCH_START: 'touch-start', TOUCH_END: 'touch-end', TOUCH_CANCEL: 'touch-cancel' };
+
 export class Prefab {
     constructor(name = 'Prefab') {
         this.name = name;
